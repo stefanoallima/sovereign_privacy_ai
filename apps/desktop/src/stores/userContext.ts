@@ -172,6 +172,8 @@ interface UserContextState {
    *  replacement so the same value maps to the same token across every
    *  conversation and document. */
   ensureRedactTerm: (label: string, value: string) => string;
+  /** Batch get-or-create redaction terms with at most ONE store write + backup. */
+  ensureRedactTermsBatch: (items: Array<{ label: string; value: string }>) => string[];
   removeCustomRedactTerm: (index: number) => void;
   importCustomRedactTerms: (csv: string) => number;
   clearCustomRedactTerms: () => void;
@@ -247,6 +249,9 @@ export const useUserContextStore = create<UserContextState>()(
             activeProfileId: profileId,
             currentPII: profile.piiValues,
           });
+          import('@tauri-apps/api/core')
+            .then(({ invoke }) => invoke('clear_gliner_cache'))
+            .catch(() => {});
         }
       },
 
@@ -414,10 +419,27 @@ export const useUserContextStore = create<UserContextState>()(
       },
 
       ensureRedactTerm: (label, value) => {
-        const normalizedValue = normalizeRedactValue(value);
-        // Too short to redact safely (mirrors the Rust redactor's >= 2 rule).
-        if (normalizedValue.length < 2) return normalizedValue;
-        const key = canonicalRedactKey(value);
+        return get().ensureRedactTermsBatch([{ label, value }])[0];
+      },
+
+      ensureRedactTermsBatch: (items) => {
+        if (items.length === 0) return [];
+
+        let hasNew = false;
+        const normalizedItems = items.map((item) => {
+          const normalizedValue = normalizeRedactValue(item.value);
+          return {
+            label: item.label.trim(),
+            normalizedValue,
+            key: canonicalRedactKey(item.value),
+            tooShort: normalizedValue.length < 2,
+          };
+        });
+
+        // Fast exit if every item is too short — avoid creating a profile needlessly
+        if (normalizedItems.every((i) => i.tooShort)) {
+          return normalizedItems.map((i) => i.normalizedValue);
+        }
 
         ensureActiveProfile();
         const state = get();
@@ -426,35 +448,56 @@ export const useUserContextStore = create<UserContextState>()(
         );
         const currentTerms = activeProfile?.customRedactTerms || [];
 
-        // Same value (case/whitespace/unicode-insensitive) → same replacement, every time.
-        const existing = currentTerms.find(
-          (t) => canonicalRedactKey(t.value) === key
-        );
-        if (existing) return existing.replacement;
+        const existingMap = new Map<string, string>();
+        for (const t of currentTerms) {
+          existingMap.set(canonicalRedactKey(t.value), t.replacement);
+        }
 
-        const trimmedLabel = label.trim();
-        const typeIdx = getNextTypeIndex(trimmedLabel, currentTerms);
-        const replacement = generateReplacementString(
-          trimmedLabel,
-          normalizedValue.length,
-          typeIdx
-        );
+        const workingTerms: CustomRedactTerm[] = [...currentTerms];
+        const addedTerms: CustomRedactTerm[] = [];
+        const results: string[] = new Array(items.length);
 
-        if (state.activeProfileId) {
-          const newTerms = [
-            ...currentTerms,
-            { label: trimmedLabel, value: normalizedValue, replacement },
-          ];
+        for (let i = 0; i < normalizedItems.length; i++) {
+          const item = normalizedItems[i];
+          if (item.tooShort) {
+            results[i] = item.normalizedValue;
+            continue;
+          }
+          const existing = existingMap.get(item.key);
+          if (existing) {
+            results[i] = existing;
+            continue;
+          }
+          const typeIdx = getNextTypeIndex(item.label, workingTerms);
+          const replacement = generateReplacementString(
+            item.label,
+            item.normalizedValue.length,
+            typeIdx
+          );
+          const term: CustomRedactTerm = {
+            label: item.label,
+            value: item.normalizedValue,
+            replacement,
+          };
+          workingTerms.push(term);
+          addedTerms.push(term);
+          existingMap.set(item.key, replacement);
+          results[i] = replacement;
+          hasNew = true;
+        }
+
+        if (hasNew && state.activeProfileId) {
           set({
             profiles: state.profiles.map((p) =>
               p.id === state.activeProfileId
-                ? { ...p, customRedactTerms: newTerms, updatedAt: new Date() }
+                ? { ...p, customRedactTerms: workingTerms, updatedAt: new Date() }
                 : p
             ),
           });
-          backupTermsToRust(newTerms);
+          backupTermsToRust(workingTerms);
         }
-        return replacement;
+
+        return results;
       },
 
       removeCustomRedactTerm: (index) => {

@@ -15,22 +15,32 @@ use crate::user_profile::UserProfileStore;
 
 /// Encrypt an arbitrary UTF-8 string. Returns nonce-prefixed ciphertext bytes.
 #[tauri::command]
-pub fn encrypt_string(
+pub async fn encrypt_string(
     plaintext: String,
     key_manager: State<'_, Arc<StdMutex<EncryptionKeyManager>>>,
 ) -> Result<Vec<u8>, String> {
-    let km = key_manager.lock().map_err(|e| e.to_string())?;
-    PiiEncryption::encrypt(&plaintext, &km).map_err(|e| e.to_string())
+    let km_arc = key_manager.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let km = km_arc.lock().map_err(|e| e.to_string())?;
+        PiiEncryption::encrypt(&plaintext, &km).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Encryption task failed: {e}"))?
 }
 
 /// Decrypt bytes produced by `encrypt_string` back to the original string.
 #[tauri::command]
-pub fn decrypt_string(
+pub async fn decrypt_string(
     ciphertext: Vec<u8>,
     key_manager: State<'_, Arc<StdMutex<EncryptionKeyManager>>>,
 ) -> Result<String, String> {
-    let km = key_manager.lock().map_err(|e| e.to_string())?;
-    PiiEncryption::decrypt(&ciphertext, &km).map_err(|e| e.to_string())
+    let km_arc = key_manager.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let km = km_arc.lock().map_err(|e| e.to_string())?;
+        PiiEncryption::decrypt(&ciphertext, &km).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Decryption task failed: {e}"))?
 }
 
 // ---- Key custody status, rotation, import/export ----

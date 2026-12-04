@@ -1,6 +1,7 @@
 use rusqlite::{Connection, params};
 use serde::{Serialize, Deserialize};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use log::info;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,20 +14,38 @@ pub struct Memory {
     pub relevance_score: Option<f64>,
 }
 
+#[derive(Clone)]
 pub struct LocalMemoryStore {
     db_path: PathBuf,
+    conn: Arc<Mutex<Connection>>,
 }
 
 impl LocalMemoryStore {
     pub fn new(data_dir: &PathBuf) -> Result<Self, String> {
         let db_path = data_dir.join("memories.db");
-        let store = Self { db_path };
+        let conn = Self::open_conn(&db_path)?;
+        let store = Self {
+            db_path,
+            conn: Arc::new(Mutex::new(conn)),
+        };
         store.init_db()?;
         Ok(store)
     }
 
+    fn open_conn(db_path: &PathBuf) -> Result<Connection, String> {
+        let conn = Connection::open(db_path)
+            .map_err(|e| format!("Failed to open memory DB at {}: {}", db_path.display(), e))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(|e| format!("Failed to configure memory DB pragmas: {}", e))?;
+        Ok(conn)
+    }
+
     fn init_db(&self) -> Result<(), String> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn()?;
         conn.execute_batch("
             CREATE TABLE IF NOT EXISTS memories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -58,14 +77,15 @@ impl LocalMemoryStore {
         Ok(())
     }
 
-    fn connect(&self) -> Result<Connection, String> {
-        Connection::open(&self.db_path)
-            .map_err(|e| format!("Failed to open memory DB at {}: {}", self.db_path.display(), e))
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        self.conn
+            .lock()
+            .map_err(|_| "Memory DB mutex poisoned".to_string())
     }
 
     /// Store a new memory entry and return its row id.
     pub fn add_memory(&self, text: &str, conversation_id: Option<&str>, role: &str) -> Result<i64, String> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO memories (text, conversation_id, role) VALUES (?1, ?2, ?3)",
             params![text, conversation_id, role],
@@ -80,10 +100,8 @@ impl LocalMemoryStore {
     /// Words shorter than 2 characters are ignored.
     /// Returns results ranked by relevance (best match first).
     pub fn search_memories(&self, query: &str, top_k: usize) -> Result<Vec<Memory>, String> {
-        let conn = self.connect()?;
-
-        // Clean the query for FTS5: keep only alphanumeric + whitespace, split into
-        // words of length >= 2, join with OR for a broad match.
+        // Clean the query for FTS5 BEFORE locking self.conn so empty fallback
+        // to recent_memories() never re-enters the mutex.
         let clean_query: String = query.chars()
             .filter(|c| c.is_alphanumeric() || c.is_whitespace())
             .collect();
@@ -97,6 +115,8 @@ impl LocalMemoryStore {
             // No valid search terms -- fall back to most recent memories
             return self.recent_memories(top_k);
         }
+
+        let conn = self.lock_conn()?;
 
         let mut stmt = conn.prepare(
             "SELECT m.id, m.text, m.conversation_id, m.role, m.created_at,
@@ -132,7 +152,7 @@ impl LocalMemoryStore {
 
     /// Return the most recent memories, newest first.
     pub fn recent_memories(&self, limit: usize) -> Result<Vec<Memory>, String> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, text, conversation_id, role, created_at, NULL as relevance_score
              FROM memories
@@ -164,7 +184,7 @@ impl LocalMemoryStore {
 
     /// Delete all memories associated with a conversation.
     pub fn delete_memories_by_conversation(&self, conversation_id: &str) -> Result<usize, String> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn()?;
         let count = conn.execute(
             "DELETE FROM memories WHERE conversation_id = ?1",
             params![conversation_id],
@@ -175,7 +195,7 @@ impl LocalMemoryStore {
 
     /// Return total number of stored memories.
     pub fn memory_count(&self) -> Result<usize, String> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn()?;
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM memories",
             [],

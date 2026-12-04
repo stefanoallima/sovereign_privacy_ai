@@ -286,7 +286,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
-        .manage(DbState(Mutex::new(conn)))
+        .manage(DbState(Arc::new(Mutex::new(conn))))
         .manage(TtsState(Mutex::new(tts)))
         .manage(SttState(Mutex::new(stt)))
         .manage(inference_state)
@@ -329,6 +329,13 @@ pub fn run() {
             commands::delete_context,
             // Utility
             commands::get_db_path,
+            // Indexed JSON collection store (StorageAdapter)
+            commands::storage_list,
+            commands::storage_get,
+            commands::storage_put,
+            commands::storage_delete,
+            commands::storage_delete_by_parent,
+            commands::storage_import_bundle,
             // TTS
             tts_commands::tts_get_status,
             tts_commands::tts_initialize,
@@ -349,6 +356,8 @@ pub fn run() {
             inference_commands::extract_pii_from_document,
             inference_commands::extract_pii_dynamic,
             inference_commands::ollama_generate,
+            inference_commands::local_generate_stream,
+            inference_commands::cancel_local_generation,
             inference_commands::ollama_pull_model,
             inference_commands::ollama_initialize,
             inference_commands::get_model_status,
@@ -404,6 +413,7 @@ pub fn run() {
             gliner_commands::delete_gliner_model,
             gliner_commands::get_gliner_models_dir,
             gliner_commands::detect_pii_with_gliner,
+            gliner_commands::clear_gliner_cache,
             // Embedding Models (local ONNX text embeddings)
             embedding_commands::list_embedding_models,
             embedding_commands::get_embedding_models_dir,
@@ -425,6 +435,7 @@ pub fn run() {
             redaction_commands::redact_text_command,
             redaction_commands::redact_messages_command,
             redaction_commands::rehydrate_text_command,
+            redaction_commands::prepare_redacted_payload,
             // Local Memory (FTS5 search)
             local_memory_commands::add_memory,
             local_memory_commands::search_memories,
@@ -474,12 +485,13 @@ pub fn run() {
             }
 
             // Eagerly warm up the local model in the background if it is already downloaded.
-            // This hides the 30-60 s load time: by the time the user sends their first message
-            // the model is already in memory and inference starts immediately.
-            {
+            // Delayed briefly so initial WebView boot isn't starved of disk I/O, and
+            // opt-out via AILOCALMIND_SKIP_PRELOAD=1.
+            if std::env::var("AILOCALMIND_SKIP_PRELOAD").as_deref() != Ok("1") {
                 let inference_state = app.state::<InferenceState>();
                 let inf_arc = inference_state.0.clone();
                 tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     // Briefly lock just to clone the inner Arc, then release immediately
                     let inference = {
                         let guard = inf_arc.lock().await;

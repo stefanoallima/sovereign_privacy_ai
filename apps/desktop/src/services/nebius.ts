@@ -141,13 +141,14 @@ export class OpenAICompatibleClient {
    */
   private async redactBackstop(messages: ChatMessage[]): Promise<ChatMessage[]> {
     try {
-      const { redactKnownTerms } = await import("./cloud-redaction");
-      return await Promise.all(
-        messages.map(async (m) => ({
-          ...m,
-          content: (await redactKnownTerms(m.content)).redacted,
-        }))
+      const { redactKnownTermsBatch } = await import("./cloud-redaction");
+      const { redacted } = await redactKnownTermsBatch(
+        messages.map((m) => m.content)
       );
+      return messages.map((m, i) => ({
+        ...m,
+        content: redacted[i] ?? m.content,
+      }));
     } catch (e) {
       // If the backstop itself fails, fall back to the caller-redacted messages
       // rather than blocking the send (callers already redact up front) — but make

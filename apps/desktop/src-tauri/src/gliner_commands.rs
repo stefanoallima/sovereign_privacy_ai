@@ -69,9 +69,27 @@ pub async fn detect_pii_with_gliner(
     text: String,
     confidence_threshold: Option<f32>,
     enabled_labels: Option<Vec<String>>,
+    use_cache: Option<bool>,
 ) -> Result<Vec<DetectedEntity>, String> {
     let guard = state.0.lock().await;
     let backend = guard.as_ref().ok_or(UNAVAILABLE)?;
     info!("Detecting PII with GLiNER (text length: {} chars)", text.len());
-    backend.detect_pii(&text, confidence_threshold, enabled_labels).await
+    backend
+        .detect_pii(
+            &text,
+            confidence_threshold,
+            enabled_labels,
+            use_cache.unwrap_or(true),
+        )
+        .await
+}
+
+/// Clear the in-memory GLiNER entity cache (e.g., when switching user profiles).
+#[tauri::command]
+pub async fn clear_gliner_cache(state: State<'_, GlinerState>) -> Result<(), String> {
+    let guard = state.0.lock().await;
+    if let Some(backend) = guard.as_ref() {
+        backend.clear_cache();
+    }
+    Ok(())
 }

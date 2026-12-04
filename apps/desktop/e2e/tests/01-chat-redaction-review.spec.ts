@@ -49,7 +49,7 @@ const STUB_RESPONSE = {
 // already cleared localStorage and IndexedDB in beforeEach).
 // ---------------------------------------------------------------------------
 
-const APP_URL = "http://localhost:5173";
+const APP_URL = `http://localhost:${process.env.E2E_PORT || "5173"}`;
 
 // ---------------------------------------------------------------------------
 // Tests

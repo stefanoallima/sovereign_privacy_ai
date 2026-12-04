@@ -4,9 +4,15 @@ import { useChatStore, useCanvasStore } from '@/stores';
 import { usePersonasStore } from '@/stores';
 
 export function ProjectExplorer() {
-  const { projects, conversations, selectConversation, createConversation, createProject } = useChatStore();
-  const { documents, openPanel, streamingDocId } = useCanvasStore();
-  const { selectedPersonaId } = usePersonasStore();
+  const projects = useChatStore((s) => s.projects);
+  const conversations = useChatStore((s) => s.conversations);
+  const selectConversation = useChatStore((s) => s.selectConversation);
+  const createConversation = useChatStore((s) => s.createConversation);
+  const createProject = useChatStore((s) => s.createProject);
+  const documents = useCanvasStore((s) => s.documents);
+  const openPanel = useCanvasStore((s) => s.openPanel);
+  const streamingDocId = useCanvasStore((s) => s.streamingDocId);
+  const selectedPersonaId = usePersonasStore((s) => s.selectedPersonaId);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [expandedConvs, setExpandedConvs] = useState<Set<string>>(new Set());
 

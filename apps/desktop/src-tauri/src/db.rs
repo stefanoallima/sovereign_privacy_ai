@@ -1,5 +1,6 @@
 use rusqlite::{Connection, Result, params};
 use directories::ProjectDirs;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::fs;
 use serde::{Deserialize, Serialize};
@@ -153,6 +154,12 @@ pub fn get_db_path() -> PathBuf {
 pub fn init_db() -> Result<Connection> {
     let db_path = get_db_path();
     let conn = Connection::open(&db_path)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;",
+    )?;
     create_schema(&conn)?;
     Ok(conn)
 }
@@ -299,6 +306,21 @@ pub fn create_schema(conn: &Connection) -> Result<()> {
             context TEXT DEFAULT 'Dutch Tax Code',
             cached_at TEXT NOT NULL
         );
+
+        -- Indexed JSON document collections (StorageAdapter SQLite backend)
+        CREATE TABLE IF NOT EXISTS kv_collections (
+            collection TEXT NOT NULL,
+            id TEXT NOT NULL,
+            parent_id TEXT,
+            sort_key TEXT,
+            deleted INTEGER NOT NULL DEFAULT 0,
+            payload TEXT NOT NULL,
+            PRIMARY KEY (collection, id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_kv_col_parent_sort
+            ON kv_collections(collection, parent_id, deleted, sort_key);
+        CREATE INDEX IF NOT EXISTS idx_kv_col_deleted_sort
+            ON kv_collections(collection, deleted, sort_key);
 
         -- Create indexes for better performance
         CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id);
@@ -877,4 +899,340 @@ pub fn update_pii_mapping_blob(conn: &Connection, id: &str, new_blob: &[u8]) -> 
         params![new_blob, id],
     )?;
     Ok(())
+}
+
+// ===========================================================================
+// Indexed JSON collection store (StorageAdapter backend & Dexie migration)
+// ===========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KvRecord {
+    pub collection: String,
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub sort_key: Option<String>,
+    #[serde(default)]
+    pub deleted: bool,
+    pub payload: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KvImportSummary {
+    pub counts: BTreeMap<String, usize>,
+    pub total: usize,
+    pub checksum: String,
+}
+
+/// Deterministic 64-bit FNV-1a checksum over sorted, deduplicated `(collection, id)` pairs.
+/// Mirrors `computeBundleChecksum` in TypeScript byte-for-byte.
+pub fn kv_bundle_checksum(keys: &[(String, String)]) -> String {
+    let mut sorted: Vec<(&str, &str)> = keys
+        .iter()
+        .map(|(c, id)| (c.as_str(), id.as_str()))
+        .collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for (col, id) in sorted {
+        for b in col.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= b':' as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+        for b in id.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= b'\n' as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
+pub fn kv_list(
+    conn: &Connection,
+    collection: &str,
+    parent_id: Option<&str>,
+    include_deleted: bool,
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    match (parent_id, include_deleted) {
+        (Some(pid), true) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT payload FROM kv_collections
+                 WHERE collection = ?1 AND parent_id = ?2
+                 ORDER BY sort_key ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![collection, pid], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        (Some(pid), false) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT payload FROM kv_collections
+                 WHERE collection = ?1 AND parent_id = ?2 AND deleted = 0
+                 ORDER BY sort_key ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![collection, pid], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        (None, true) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT payload FROM kv_collections
+                 WHERE collection = ?1
+                 ORDER BY sort_key ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![collection], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        (None, false) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT payload FROM kv_collections
+                 WHERE collection = ?1 AND deleted = 0
+                 ORDER BY sort_key ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![collection], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn kv_get(conn: &Connection, collection: &str, id: &str) -> Result<Option<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT payload FROM kv_collections WHERE collection = ?1 AND id = ?2",
+    )?;
+    let mut rows = stmt.query(params![collection, id])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(row.get(0)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn kv_put(conn: &Connection, record: &KvRecord) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO kv_collections (collection, id, parent_id, sort_key, deleted, payload)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![
+        record.collection,
+        record.id,
+        record.parent_id,
+        record.sort_key,
+        if record.deleted { 1i64 } else { 0i64 },
+        record.payload,
+    ])?;
+    Ok(())
+}
+
+pub fn kv_delete(conn: &Connection, collection: &str, id: &str) -> Result<()> {
+    conn.prepare_cached(
+        "DELETE FROM kv_collections WHERE collection = ?1 AND id = ?2",
+    )?
+    .execute(params![collection, id])?;
+    Ok(())
+}
+
+pub fn kv_delete_by_parent(conn: &Connection, collection: &str, parent_id: &str) -> Result<usize> {
+    let affected = conn
+        .prepare_cached("DELETE FROM kv_collections WHERE collection = ?1 AND parent_id = ?2")?
+        .execute(params![collection, parent_id])?;
+    Ok(affected)
+}
+
+pub fn kv_import_bundle(conn: &mut Connection, records: &[KvRecord]) -> Result<KvImportSummary> {
+    {
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO kv_collections (collection, id, parent_id, sort_key, deleted, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for rec in records {
+                stmt.execute(params![
+                    rec.collection,
+                    rec.id,
+                    rec.parent_id,
+                    rec.sort_key,
+                    if rec.deleted { 1i64 } else { 0i64 },
+                    rec.payload,
+                ])?;
+            }
+        }
+        tx.commit()?;
+    }
+
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut verified_keys: Vec<(String, String)> = Vec::with_capacity(records.len());
+    let mut seen: HashSet<(&str, &str)> = HashSet::with_capacity(records.len());
+
+    {
+        let mut check_stmt = conn.prepare_cached(
+            "SELECT 1 FROM kv_collections WHERE collection = ?1 AND id = ?2",
+        )?;
+        for rec in records {
+            if !seen.insert((rec.collection.as_str(), rec.id.as_str())) {
+                continue;
+            }
+            if check_stmt.exists(params![rec.collection, rec.id])? {
+                *counts.entry(rec.collection.clone()).or_insert(0) += 1;
+                verified_keys.push((rec.collection.clone(), rec.id.clone()));
+            }
+        }
+    }
+
+    let checksum = kv_bundle_checksum(&verified_keys);
+    let total = verified_keys.len();
+    Ok(KvImportSummary {
+        counts,
+        total,
+        checksum,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_kv_collections_crud_and_ordering() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_schema(&conn).unwrap();
+
+        let rec_b = KvRecord {
+            collection: "messages".into(),
+            id: "m2".into(),
+            parent_id: Some("c1".into()),
+            sort_key: Some("2026-01-01T00:00:02Z".into()),
+            deleted: false,
+            payload: r#"{"id":"m2"}"#.into(),
+        };
+        let rec_a = KvRecord {
+            collection: "messages".into(),
+            id: "m1".into(),
+            parent_id: Some("c1".into()),
+            sort_key: Some("2026-01-01T00:00:01Z".into()),
+            deleted: false,
+            payload: r#"{"id":"m1"}"#.into(),
+        };
+        let rec_del = KvRecord {
+            collection: "messages".into(),
+            id: "m3".into(),
+            parent_id: Some("c1".into()),
+            sort_key: Some("2026-01-01T00:00:03Z".into()),
+            deleted: true,
+            payload: r#"{"id":"m3"}"#.into(),
+        };
+        let rec_other = KvRecord {
+            collection: "messages".into(),
+            id: "m4".into(),
+            parent_id: Some("c2".into()),
+            sort_key: Some("2026-01-01T00:00:00Z".into()),
+            deleted: false,
+            payload: r#"{"id":"m4"}"#.into(),
+        };
+
+        kv_put(&conn, &rec_b).unwrap();
+        kv_put(&conn, &rec_a).unwrap();
+        kv_put(&conn, &rec_del).unwrap();
+        kv_put(&conn, &rec_other).unwrap();
+
+        let c1_active = kv_list(&conn, "messages", Some("c1"), false).unwrap();
+        assert_eq!(c1_active, vec![r#"{"id":"m1"}"#, r#"{"id":"m2"}"#]);
+
+        let c1_all = kv_list(&conn, "messages", Some("c1"), true).unwrap();
+        assert_eq!(c1_all.len(), 3);
+
+        assert_eq!(
+            kv_get(&conn, "messages", "m1").unwrap(),
+            Some(r#"{"id":"m1"}"#.into())
+        );
+
+        let removed = kv_delete_by_parent(&conn, "messages", "c1").unwrap();
+        assert_eq!(removed, 3);
+        assert!(kv_list(&conn, "messages", Some("c1"), true).unwrap().is_empty());
+        assert_eq!(kv_list(&conn, "messages", Some("c2"), false).unwrap().len(), 1);
+
+        kv_delete(&conn, "messages", "m4").unwrap();
+        assert_eq!(kv_get(&conn, "messages", "m4").unwrap(), None);
+    }
+
+    #[test]
+    fn test_kv_import_bundle_idempotent_and_checksum() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        create_schema(&conn).unwrap();
+
+        let records = vec![
+            KvRecord {
+                collection: "conversations".into(),
+                id: "c1".into(),
+                parent_id: None,
+                sort_key: Some("2026-01-01T00:00:00Z".into()),
+                deleted: false,
+                payload: r#"{"id":"c1","title":"Initial"}"#.into(),
+            },
+            KvRecord {
+                collection: "messages".into(),
+                id: "m1".into(),
+                parent_id: Some("c1".into()),
+                sort_key: Some("2026-01-01T00:00:01Z".into()),
+                deleted: false,
+                payload: r#"{"id":"m1"}"#.into(),
+            },
+            KvRecord {
+                collection: "projects".into(),
+                id: "p1".into(),
+                parent_id: None,
+                sort_key: Some("2026-01-01T00:00:00Z".into()),
+                deleted: false,
+                payload: r#"{"id":"p1"}"#.into(),
+            },
+        ];
+
+        let summary = kv_import_bundle(&mut conn, &records).unwrap();
+        assert_eq!(summary.total, 3);
+        assert_eq!(summary.counts.get("conversations"), Some(&1));
+        assert_eq!(summary.counts.get("messages"), Some(&1));
+        assert_eq!(summary.counts.get("projects"), Some(&1));
+
+        let expected = kv_bundle_checksum(&[
+            ("projects".into(), "p1".into()),
+            ("conversations".into(), "c1".into()),
+            ("messages".into(), "m1".into()),
+        ]);
+        assert_eq!(summary.checksum, expected);
+
+        // Mutate c1 in SQLite, then re-import older bundle — INSERT OR IGNORE must preserve mutation
+        kv_put(
+            &conn,
+            &KvRecord {
+                collection: "conversations".into(),
+                id: "c1".into(),
+                parent_id: None,
+                sort_key: Some("2026-01-01T00:00:02Z".into()),
+                deleted: false,
+                payload: r#"{"id":"c1","title":"Updated in SQLite"}"#.into(),
+            },
+        )
+        .unwrap();
+
+        let rerun = kv_import_bundle(&mut conn, &records).unwrap();
+        assert_eq!(rerun.checksum, expected);
+        assert_eq!(
+            kv_get(&conn, "conversations", "c1").unwrap(),
+            Some(r#"{"id":"c1","title":"Updated in SQLite"}"#.into())
+        );
+    }
 }

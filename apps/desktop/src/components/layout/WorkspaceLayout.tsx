@@ -1,6 +1,10 @@
+import { lazy, Suspense } from 'react';
 import { Group as PanelGroup, Panel, Separator as PanelResizeHandle } from 'react-resizable-panels';
 import { useCanvasStore } from '@/stores';
-import { CanvasPanel } from '@/components/chat/CanvasPanel';
+
+const CanvasPanel = lazy(() =>
+  import('@/components/chat/CanvasPanel').then((m) => ({ default: m.CanvasPanel }))
+);
 
 interface WorkspaceLayoutProps {
   sidebar: React.ReactNode;
@@ -9,7 +13,7 @@ interface WorkspaceLayoutProps {
 }
 
 export function WorkspaceLayout({ sidebar, chat, contextPanel }: WorkspaceLayoutProps) {
-  const { isPanelOpen } = useCanvasStore();
+  const isPanelOpen = useCanvasStore((s) => s.isPanelOpen);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[hsl(var(--background))]">
@@ -34,7 +38,9 @@ export function WorkspaceLayout({ sidebar, chat, contextPanel }: WorkspaceLayout
 
             {/* Canvas panel — min 25%, default 45% */}
             <Panel defaultSize={45} minSize={25} className="flex flex-col overflow-hidden">
-              <CanvasPanel />
+              <Suspense fallback={null}>
+                <CanvasPanel />
+              </Suspense>
             </Panel>
           </PanelGroup>
         ) : (

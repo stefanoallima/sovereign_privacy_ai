@@ -1,4 +1,5 @@
-use crate::inference::{LocalInference, ModelStatus};
+use crate::inference::{LocalInference, ModelStatus, StreamEvent};
+use std::sync::atomic::AtomicBool;
 use crate::gpu_detect;
 use crate::llama_backend::{LlamaCppBackend, LocalModelInfo, HfModelMetadata, CustomModelStore, parse_hf_url, fetch_hf_metadata};
 use crate::ollama::{PIIExtraction, DynamicPIIExtraction};
@@ -296,6 +297,63 @@ pub async fn ollama_generate(
             Err(format!("Text generation failed: {}", e))
         }
     }
+}
+
+/// Stream text generation from local inference over a Tauri IPC Channel.
+#[tauri::command]
+pub async fn local_generate_stream(
+    prompt: String,
+    model: Option<String>,
+    on_event: tauri::ipc::Channel<StreamEvent>,
+    state: State<'_, InferenceState>,
+) -> Result<String, String> {
+    let inference = get_inference(&state).await;
+    let model_name = model.unwrap_or_else(|| inference.default_model().to_string());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let on_event_tok = on_event.clone();
+
+    eprintln!(
+        "[local_generate_stream] START — model='{}', prompt_len={} chars",
+        model_name,
+        prompt.len()
+    );
+
+    match inference
+        .generate_stream(
+            &prompt,
+            &model_name,
+            cancel,
+            Box::new(move |text| {
+                let _ = on_event_tok.send(StreamEvent::Token { text });
+            }),
+        )
+        .await
+    {
+        Ok(res) => {
+            let _ = on_event.send(StreamEvent::Done {
+                full_text: res.full_text.clone(),
+                tokens_generated: res.tokens_generated,
+                speed_tps: res.speed_tps,
+                cancelled: res.cancelled,
+            });
+            Ok(res.full_text)
+        }
+        Err(e) => {
+            let msg = format!("Text generation failed: {}", e);
+            let _ = on_event.send(StreamEvent::Error {
+                message: msg.clone(),
+            });
+            Err(msg)
+        }
+    }
+}
+
+/// Request cooperative cancellation of an active local generation.
+#[tauri::command]
+pub async fn cancel_local_generation(state: State<'_, InferenceState>) -> Result<(), String> {
+    let inference = get_inference(&state).await;
+    inference.cancel_generation();
+    Ok(())
 }
 
 /// Ensure model is downloaded/pulled

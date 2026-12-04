@@ -158,6 +158,95 @@ function awaitHydrated(store: PersistApi): Promise<void> {
   return p;
 }
 
+async function seedVaultTermsIntoRegistry(): Promise<void> {
+  const { useUserContextStore } = await import("@/stores/userContext");
+  await awaitHydrated(useUserContextStore as PersistApi); // #3: registry hydrated before term-match
+
+  // Seed the ONE registry from the PII Vault so vault-saved values are covered
+  // in every path (F3). ensureRedactTermsBatch dedupes & writes at most once.
+  try {
+    const { usePiiVaultStore } = await import("@/stores/piiVault");
+    await awaitHydrated(usePiiVaultStore as PersistApi); // #2: vault hydrated before seed
+    const items: Array<{ label: string; value: string }> = [];
+    for (const entry of usePiiVaultStore.getState().entries) {
+      if (entry.text && entry.text.trim().length >= 2) {
+        items.push({ label: entry.category, value: entry.text });
+      }
+    }
+    if (items.length > 0) {
+      useUserContextStore.getState().ensureRedactTermsBatch(items);
+    }
+  } catch {
+    // Vault unavailable — non-fatal; registry term-match below still applies.
+  }
+}
+
+/**
+ * Known-terms redaction across multiple texts in a SINGLE Rust IPC call.
+ */
+export async function redactKnownTermsBatch(
+  texts: string[]
+): Promise<{ redacted: string[]; mappings: Map<string, string> }> {
+  const mappings = new Map<string, string>();
+  if (texts.length === 0) return { redacted: [], mappings };
+  if (texts.every((t) => !t || !t.trim())) {
+    return { redacted: [...texts], mappings };
+  }
+
+  await seedVaultTermsIntoRegistry();
+
+  const { useUserContextStore, selectActiveProfile } = await import(
+    "@/stores/userContext"
+  );
+  const terms =
+    selectActiveProfile(useUserContextStore.getState())?.customRedactTerms || [];
+  if (terms.length === 0) {
+    return { redacted: [...texts], mappings };
+  }
+
+  const mappedTerms = terms.map((t) => ({
+    label: t.label,
+    value: t.value,
+    replacement: t.replacement,
+  }));
+
+  try {
+    const result = await invoke<{
+      messages: string[];
+      mappings: Record<string, string>;
+      redaction_count: number;
+    } | null>("redact_messages_command", {
+      messages: texts,
+      terms: mappedTerms,
+    });
+    if (
+      result &&
+      Array.isArray(result.messages) &&
+      result.messages.length === texts.length
+    ) {
+      for (const [k, v] of Object.entries(result.mappings || {})) {
+        mappings.set(k, v);
+      }
+      return { redacted: result.messages, mappings };
+    }
+  } catch (err) {
+    console.warn(
+      "[cloud-redaction] redact_messages_command failed, using JS fallback:",
+      err
+    );
+  }
+
+  // Fail closed: the Rust batch matcher is unavailable or returned an unexpected
+  // stub payload — redact every message in JS instead of letting PII leak.
+  const redacted = texts.map((t) => {
+    if (!t || !t.trim()) return t;
+    const fallback = jsFallbackRedact(t, terms);
+    for (const [k, v] of fallback.mappings) mappings.set(k, v);
+    return fallback.text;
+  });
+  return { redacted, mappings };
+}
+
 /**
  * Known-terms redaction: PII Vault + the profile-wide custom-term registry via
  * the Rust matcher. This is the CHEAP, deterministic pass (no GLiNER NER). It is
@@ -169,26 +258,12 @@ export async function redactKnownTerms(text: string): Promise<CloudRedaction> {
   const mappings = new Map<string, string>();
   if (!text || !text.trim()) return { redacted: text, mappings };
 
+  await seedVaultTermsIntoRegistry();
+
   const { useUserContextStore, selectActiveProfile } = await import(
     "@/stores/userContext"
   );
-  await awaitHydrated(useUserContextStore as PersistApi); // #3: registry hydrated before term-match
   let out = text;
-
-  // Seed the ONE registry from the PII Vault so vault-saved values are covered
-  // in every path (F3). ensureRedactTerm dedupes → one stable token per value.
-  try {
-    const { usePiiVaultStore } = await import("@/stores/piiVault");
-    await awaitHydrated(usePiiVaultStore as PersistApi); // #2: vault hydrated before seed
-    const ensureRedactTerm = useUserContextStore.getState().ensureRedactTerm;
-    for (const entry of usePiiVaultStore.getState().entries) {
-      if (entry.text && entry.text.trim().length >= 2) {
-        ensureRedactTerm(entry.category, entry.text);
-      }
-    }
-  } catch {
-    // Vault unavailable — non-fatal; registry term-match below still applies.
-  }
 
   // Profile-wide term-matching against the full registry (Rust).
   const terms =
@@ -222,10 +297,214 @@ export async function redactKnownTerms(text: string): Promise<CloudRedaction> {
   return { redacted: out, mappings };
 }
 
+export interface PreparedRedactTerm {
+  label: string;
+  value: string;
+  replacement: string;
+}
+
+export interface PreparedPayloadResult {
+  messages: string[];
+  mappings: Map<string, string>;
+  redactionCount: number;
+  detectedEntities: GlinerEntity[];
+  newTerms: PreparedRedactTerm[];
+}
+
+interface PreparedPayloadWire {
+  messages: string[];
+  mappings: Record<string, string>;
+  redactionCount: number;
+  detectedEntities: GlinerEntity[];
+  newTerms: PreparedRedactTerm[];
+}
+
+async function tryPrepareRedactedPayloadRust(
+  messages: string[],
+  opts?: {
+    runGlinerOnIndex?: number;
+    useCache?: boolean;
+    persistNewTerms?: boolean;
+    confidenceThreshold?: number | null;
+    enabledLabels?: string[] | null;
+  }
+): Promise<PreparedPayloadResult | null> {
+  if (messages.length === 0) {
+    return {
+      messages: [],
+      mappings: new Map<string, string>(),
+      redactionCount: 0,
+      detectedEntities: [],
+      newTerms: [],
+    };
+  }
+
+  await seedVaultTermsIntoRegistry();
+  const { useUserContextStore, selectActiveProfile } = await import(
+    "@/stores/userContext"
+  );
+  const terms =
+    selectActiveProfile(useUserContextStore.getState())?.customRedactTerms || [];
+  const mappedTerms = terms.map((t) => ({
+    label: t.label,
+    value: t.value,
+    replacement: t.replacement,
+  }));
+
+  try {
+    const res = await invoke<PreparedPayloadWire | null>(
+      "prepare_redacted_payload",
+      {
+        messages,
+        terms: mappedTerms,
+        runGlinerOnIndex: opts?.runGlinerOnIndex ?? null,
+        confidenceThreshold: opts?.confidenceThreshold ?? null,
+        enabledLabels: opts?.enabledLabels ?? null,
+        useCache: opts?.useCache ?? true,
+      }
+    );
+    if (
+      res &&
+      Array.isArray(res.messages) &&
+      res.messages.length === messages.length
+    ) {
+      const detectedEntities = Array.isArray(res.detectedEntities)
+        ? res.detectedEntities
+        : [];
+      const newTerms = Array.isArray(res.newTerms) ? res.newTerms : [];
+      if (opts?.persistNewTerms !== false && newTerms.length > 0) {
+        useUserContextStore
+          .getState()
+          .ensureRedactTermsBatch(
+            newTerms.map((t) => ({ label: t.label, value: t.value }))
+          );
+      }
+      const mappings = new Map<string, string>();
+      for (const [k, v] of Object.entries(res.mappings || {})) {
+        mappings.set(k, v);
+      }
+      return {
+        messages: res.messages,
+        mappings,
+        redactionCount: res.redactionCount ?? mappings.size,
+        detectedEntities,
+        newTerms,
+      };
+    }
+  } catch (err) {
+    console.warn(
+      "[cloud-redaction] prepare_redacted_payload unavailable, falling back:",
+      err
+    );
+  }
+  return null;
+}
+
+async function applyGlinerFallback(
+  text: string,
+  mappings: Map<string, string>,
+  persistNewTerms: boolean
+): Promise<{ text: string; entities: GlinerEntity[] }> {
+  const entities = await detectGlinerEntities(text);
+  if (entities.length === 0 || !persistNewTerms) {
+    return { text, entities };
+  }
+
+  const { useUserContextStore } = await import("@/stores/userContext");
+  await awaitHydrated(useUserContextStore as PersistApi);
+
+  const sorted = [...entities].sort((a, b) => b.start - a.start);
+  const validEntities: Array<{ entity: GlinerEntity; original: string }> = [];
+  for (const e of sorted) {
+    const original = text.substring(e.start, e.end);
+    if (!original.toLowerCase().includes(e.text.toLowerCase().substring(0, 3))) {
+      continue;
+    }
+    validEntities.push({ entity: e, original });
+  }
+  if (validEntities.length === 0) {
+    return { text, entities };
+  }
+
+  const tokens = useUserContextStore
+    .getState()
+    .ensureRedactTermsBatch(
+      validEntities.map(({ entity, original }) => ({
+        label: entity.label,
+        value: original,
+      }))
+    );
+
+  let updated = text;
+  for (let i = 0; i < validEntities.length; i++) {
+    const { entity, original } = validEntities[i];
+    const token = tokens[i];
+    if (!token || token === original) continue;
+    updated =
+      updated.substring(0, entity.start) + token + updated.substring(entity.end);
+    mappings.set(token, original);
+  }
+  return { text: updated, entities };
+}
+
+/**
+ * Single-IPC preparation for cloud-bound messages (optional GLiNER NER + known-terms
+ * redaction across the entire message list). Fails closed to JS/batch fallback if the
+ * unified Rust command is unavailable (e.g. Android web or mocked test environments).
+ */
+export async function prepareRedactedPayload(
+  messages: string[],
+  opts?: {
+    runGlinerOnIndex?: number;
+    useCache?: boolean;
+    persistNewTerms?: boolean;
+    confidenceThreshold?: number | null;
+    enabledLabels?: string[] | null;
+  }
+): Promise<PreparedPayloadResult> {
+  const rustPrepared = await tryPrepareRedactedPayloadRust(messages, opts);
+  if (rustPrepared) return rustPrepared;
+
+  const working = [...messages];
+  const mappings = new Map<string, string>();
+  let detectedEntities: GlinerEntity[] = [];
+
+  if (
+    typeof opts?.runGlinerOnIndex === "number" &&
+    opts.runGlinerOnIndex >= 0 &&
+    opts.runGlinerOnIndex < working.length &&
+    working[opts.runGlinerOnIndex]?.trim()
+  ) {
+    const idx = opts.runGlinerOnIndex;
+    try {
+      const res = await applyGlinerFallback(
+        working[idx],
+        mappings,
+        opts?.persistNewTerms !== false
+      );
+      working[idx] = res.text;
+      detectedEntities = res.entities;
+    } catch {
+      // GLiNER unavailable — known-terms pass below still applies.
+    }
+  }
+
+  const batch = await redactKnownTermsBatch(working);
+  for (const [k, v] of batch.mappings) mappings.set(k, v);
+
+  return {
+    messages: batch.redacted,
+    mappings,
+    redactionCount: mappings.size,
+    detectedEntities,
+    newTerms: [],
+  };
+}
+
 /**
  * Canonical redactor for cloud-bound text.
- *   1. GLiNER NER -> stable tokens via `ensureRedactTerm` (registers new values
- *      so they are redacted identically everywhere from now on).
+ *   1. GLiNER NER -> stable tokens via `ensureRedactTermsBatch` (registers new
+ *      values so they are redacted identically everywhere from now on).
  *   2. Known-terms pass (`redactKnownTerms`): PII Vault + the profile-wide
  *      registry, covering every known value including those just registered.
  */
@@ -233,30 +512,22 @@ export async function redactForCloud(text: string): Promise<CloudRedaction> {
   const mappings = new Map<string, string>();
   if (!text || !text.trim()) return { redacted: text, mappings };
 
-  const { useUserContextStore } = await import("@/stores/userContext");
-  await awaitHydrated(useUserContextStore as PersistApi); // #3: registry hydrated before GLiNER seeds it
-  let out = text;
+  const prepared = await tryPrepareRedactedPayloadRust([text], {
+    runGlinerOnIndex: 0,
+    useCache: true,
+    persistNewTerms: true,
+  });
+  if (prepared && prepared.messages.length === 1) {
+    return {
+      redacted: prepared.messages[0],
+      mappings: prepared.mappings,
+    };
+  }
 
-  // 1. GLiNER NER → stable registry tokens (novel-PII detection), windowed so
-  //    long documents are fully scanned rather than skipped.
+  let out = text;
   try {
-    const ensureRedactTerm = useUserContextStore.getState().ensureRedactTerm;
-    const entities = await detectGlinerEntities(out);
-    if (entities.length > 0) {
-      // Descending by position so replacements don't shift later indices.
-      const sorted = [...entities].sort((a, b) => b.start - a.start);
-      for (const e of sorted) {
-        const original = out.substring(e.start, e.end);
-        if (
-          !original.toLowerCase().includes(e.text.toLowerCase().substring(0, 3))
-        )
-          continue;
-        const token = ensureRedactTerm(e.label, original);
-        if (!token || token === original) continue;
-        out = out.substring(0, e.start) + token + out.substring(e.end);
-        mappings.set(token, original);
-      }
-    }
+    const res = await applyGlinerFallback(out, mappings, true);
+    out = res.text;
   } catch {
     // GLiNER unavailable — known-terms pass below still covers known PII.
   }

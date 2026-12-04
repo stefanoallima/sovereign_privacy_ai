@@ -13,8 +13,10 @@ pub async fn add_memory(
     role: String,
     state: State<'_, Mutex<LocalMemoryState>>,
 ) -> Result<i64, String> {
-    let state = state.lock().await;
-    state.store.add_memory(&text, conversation_id.as_deref(), &role)
+    let store = state.lock().await.store.clone();
+    tokio::task::spawn_blocking(move || store.add_memory(&text, conversation_id.as_deref(), &role))
+        .await
+        .map_err(|e| format!("Memory task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -23,8 +25,10 @@ pub async fn search_memories(
     top_k: Option<usize>,
     state: State<'_, Mutex<LocalMemoryState>>,
 ) -> Result<Vec<Memory>, String> {
-    let state = state.lock().await;
-    state.store.search_memories(&query, top_k.unwrap_or(5))
+    let store = state.lock().await.store.clone();
+    tokio::task::spawn_blocking(move || store.search_memories(&query, top_k.unwrap_or(5)))
+        .await
+        .map_err(|e| format!("Memory search task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -32,8 +36,10 @@ pub async fn recent_memories(
     limit: Option<usize>,
     state: State<'_, Mutex<LocalMemoryState>>,
 ) -> Result<Vec<Memory>, String> {
-    let state = state.lock().await;
-    state.store.recent_memories(limit.unwrap_or(10))
+    let store = state.lock().await.store.clone();
+    tokio::task::spawn_blocking(move || store.recent_memories(limit.unwrap_or(10)))
+        .await
+        .map_err(|e| format!("Memory task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -41,14 +47,18 @@ pub async fn delete_conversation_memories(
     conversation_id: String,
     state: State<'_, Mutex<LocalMemoryState>>,
 ) -> Result<usize, String> {
-    let state = state.lock().await;
-    state.store.delete_memories_by_conversation(&conversation_id)
+    let store = state.lock().await.store.clone();
+    tokio::task::spawn_blocking(move || store.delete_memories_by_conversation(&conversation_id))
+        .await
+        .map_err(|e| format!("Memory task failed: {}", e))?
 }
 
 #[tauri::command]
 pub async fn get_memory_count(
     state: State<'_, Mutex<LocalMemoryState>>,
 ) -> Result<usize, String> {
-    let state = state.lock().await;
-    state.store.memory_count()
+    let store = state.lock().await.store.clone();
+    tokio::task::spawn_blocking(move || store.memory_count())
+        .await
+        .map_err(|e| format!("Memory task failed: {}", e))?
 }

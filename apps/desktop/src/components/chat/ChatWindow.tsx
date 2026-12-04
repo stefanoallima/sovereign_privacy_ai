@@ -11,11 +11,12 @@ import { useFormFill } from "@/hooks/useFormFill";
 import { useFormFillStore } from "@/stores/formFill";
 import { useFirstSendTour } from "@/hooks/useAppTour";
 import { MessageBubble } from "./MessageBubble";
+import { StreamingMessageBubble } from "./StreamingMessageBubble";
+import { ChatComposer, type ChatComposerHandle } from "./ChatComposer";
 import { FormFillProgress } from "./FormFillProgress";
 import { GapFillPrompt } from "./GapFillPrompt";
 import { PromptReviewPanel } from "./PromptReviewPanel";
 import { LivingBrief } from "./LivingBrief";
-import { AttachmentButton } from "./AttachmentButton";
 import { AttachmentPreview } from "./AttachmentPreview";
 import { getNebiusClient } from "@/services/nebius";
 import { BRAND } from "@/config/branding";
@@ -23,9 +24,8 @@ import { filterVisiblePersonas } from "@/config/filters";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
-import type { FileAttachment } from "@/types";
+import type { FileAttachment, Message } from "@/types";
 import {
-  Send,
   AlertTriangle,
   Sparkles,
   FolderKanban,
@@ -36,10 +36,14 @@ import {
   EyeOff,
   Lock,
   ShieldCheck,
-  Zap,
-  Settings2,
   Upload,
 } from "lucide-react";
+
+const EMPTY_MESSAGES: Message[] = [];
+const MESSAGE_ROW_STYLE: React.CSSProperties = {
+  contentVisibility: "auto",
+  containIntrinsicSize: "auto 120px",
+};
 
 // A paragraph is "structural" when its first non-empty line looks like a step,
 // header, code block, table, or list — including emoji-prefixed formats.
@@ -166,19 +170,13 @@ interface ParsedDocumentDto {
 }
 
 export function ChatWindow() {
-  const [input, setInput] = useState("");
   const [modelStatus, setModelStatus] = useState<ModelStatus | null>(null);
   const [isDownloadingModel, setIsDownloadingModel] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
+  const composerRef = useRef<ChatComposerHandle>(null);
   const generatingTitleRef = useRef(false);
-
-  // Mention state
-  const [showMentionMenu, setShowMentionMenu] = useState(false);
-  const [mentionQuery, setMentionQuery] = useState("");
-  const [mentionIndex, setMentionIndex] = useState(0);
-  const [cursorPosition, setCursorPosition] = useState(0);
-  const [mentionedPersonas, setMentionedPersonas] = useState<string[]>([]); // Track mentioned persona IDs
 
   // Attachment state
   const [pendingAttachment, setPendingAttachment] =
@@ -187,33 +185,37 @@ export function ChatWindow() {
   const [isDragging, setIsDragging] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
 
-  const {
-    currentConversationId,
-    conversations,
-    getCurrentMessages,
-    getCurrentConversation,
-    isLoading,
-    streamingContent,
-    updateConversationTitle,
-    updateConversationModel,
-    createConversation,
-    projects,
-    linkMessageToCanvas,
-    addMessage,
-  } = useChatStore();
+  const currentConversationId = useChatStore((s) => s.currentConversationId);
+  const conversation = useChatStore((s) =>
+    s.currentConversationId
+      ? s.conversations.find((c) => c.id === s.currentConversationId)
+      : undefined
+  );
+  const messages =
+    useChatStore((s) =>
+      s.currentConversationId ? s.messages[s.currentConversationId] : undefined
+    ) ?? EMPTY_MESSAGES;
+  const isLoading = useChatStore((s) => s.isLoading);
+  const updateConversationTitle = useChatStore((s) => s.updateConversationTitle);
+  const updateConversationModel = useChatStore((s) => s.updateConversationModel);
+  const createConversation = useChatStore((s) => s.createConversation);
+  const projects = useChatStore((s) => s.projects);
+  const linkMessageToCanvas = useChatStore((s) => s.linkMessageToCanvas);
+  const addMessage = useChatStore((s) => s.addMessage);
 
-  const { createDocument, openPanel, getDocumentsByConversation } =
-    useCanvasStore();
+  const createDocument = useCanvasStore((s) => s.createDocument);
+  const openPanel = useCanvasStore((s) => s.openPanel);
+  const documents = useCanvasStore((s) => s.documents);
 
-  const {
-    settings,
-    getEnabledModels,
-    getDefaultModel,
-    isAirplaneModeActive,
-    setPrivacyMode,
-    getActivePrivacyMode,
-  } = useSettingsStore();
-  const { personas, getPersonaById } = usePersonasStore();
+  const settings = useSettingsStore((s) => s.settings);
+  const getEnabledModels = useSettingsStore((s) => s.getEnabledModels);
+  const getDefaultModel = useSettingsStore((s) => s.getDefaultModel);
+  const isAirplaneModeActive = useSettingsStore((s) => s.isAirplaneModeActive);
+  const setPrivacyMode = useSettingsStore((s) => s.setPrivacyMode);
+  const getActivePrivacyMode = useSettingsStore((s) => s.getActivePrivacyMode);
+
+  const personas = usePersonasStore((s) => s.personas);
+  const getPersonaById = usePersonasStore((s) => s.getPersonaById);
   const {
     sendMessage,
     sendMultiPersonaMessage,
@@ -227,8 +229,6 @@ export function ChatWindow() {
   const activeUserProfile = useUserContextStore(selectActiveProfile);
   const customTermsCount = activeUserProfile?.customRedactTerms?.length || 0;
 
-  const messages = getCurrentMessages();
-  const conversation = getCurrentConversation();
   const conversationPersonaId = conversation?.personaId;
   const conversationProjectId = conversation?.projectId;
   const persona = useMemo(
@@ -239,6 +239,16 @@ export function ChatWindow() {
     () => projects.find((p) => p.id === conversationProjectId),
     [projects, conversationProjectId]
   );
+  const canvasTitleMap = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!currentConversationId) return map;
+    for (const d of documents) {
+      if (d.conversationId === currentConversationId) {
+        map.set(d.id, d.title);
+      }
+    }
+    return map;
+  }, [documents, currentConversationId]);
   const hasApiKey = !!settings.nebiusApiKey;
   const isAirplane = isAirplaneModeActive();
   const availableModels = useMemo(
@@ -282,43 +292,6 @@ export function ChatWindow() {
     [personas],
   );
 
-  // Filtered personas for mention menu (includes @here and @all)
-  const filteredPersonas = useMemo(() => {
-    if (!showMentionMenu) return [];
-    const specialMentions = [
-      {
-        id: "_here",
-        name: "here",
-        icon: "📍",
-        description: "All active personas in this thread",
-        isSpecial: true,
-      },
-      {
-        id: "_all",
-        name: "all",
-        icon: "📢",
-        description: "All available personas",
-        isSpecial: true,
-      },
-    ];
-    const q = mentionQuery.toLowerCase();
-    return [
-      ...visiblePersonas.filter(
-        (p) =>
-          p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)
-      ),
-      ...specialMentions.filter((s) => s.name.toLowerCase().includes(q)),
-    ];
-  }, [showMentionMenu, mentionQuery, visiblePersonas]);
-
-  // Helper to get privacy icon for a persona
-  const getPrivacyIcon = (p: any) => {
-    if (p.preferred_backend === "ollama") return "🔒";
-    if (p.preferred_backend === "hybrid" || p.enable_local_anonymizer)
-      return "🔐";
-    return "⚡";
-  };
-
   // Helper to get backend privacy mode for a persona (for MessageBubble)
   const getBackendMode = (
     p: any,
@@ -330,52 +303,6 @@ export function ChatWindow() {
     if (p.preferred_backend === "normattiva") return "normattiva";
     return "cloud";
   };
-
-  // Parse all @mentions from input text
-  const parseMentionsFromInput = (text: string): string[] => {
-    const mentionRegex = /@(\w+(?:\s+\w+)?)/g;
-    const mentions: string[] = [];
-    let match;
-
-    while ((match = mentionRegex.exec(text)) !== null) {
-      const mentionName = match[1].toLowerCase();
-
-      // Check for special mentions
-      if (mentionName === "here") {
-        // @here = all personas that have participated in this thread
-        // For now, just use the current persona
-        if (persona) mentions.push(persona.id);
-      } else if (mentionName === "all") {
-        // @all = all personas
-        personas.forEach((p) => mentions.push(p.id));
-      } else {
-        // Find matching persona by name
-        const matchedPersona = personas.find(
-          (p) =>
-            p.name.toLowerCase() === mentionName ||
-            p.name.toLowerCase().startsWith(mentionName)
-        );
-        if (matchedPersona && !mentions.includes(matchedPersona.id)) {
-          mentions.push(matchedPersona.id);
-        }
-      }
-    }
-
-    return mentions;
-  };
-
-  // Update mentioned personas when input changes (debounced to avoid lag)
-  useEffect(() => {
-    if (!input.includes("@")) {
-      if (mentionedPersonas.length > 0) setMentionedPersonas([]);
-      return;
-    }
-    const timer = setTimeout(() => {
-      const parsed = parseMentionsFromInput(input);
-      setMentionedPersonas(parsed);
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [input, personas]);
 
   // Check privacy engine model status on mount
   useEffect(() => {
@@ -412,93 +339,54 @@ export function ChatWindow() {
     }
   };
 
-  // Auto-scroll to bottom
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, streamingContent]);
+  const handleScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    isNearBottomRef.current =
+      el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  }, []);
 
-  // Auto-resize textarea
+  // Auto-scroll when committed messages are added
   useEffect(() => {
-    if (textareaRef.current) {
-      textareaRef.current.style.height = "auto";
-      textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 192)}px`;
+    if (isNearBottomRef.current) {
+      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [input]);
+  }, [messages.length]);
 
-  // (model selector removed — replaced by privacy mode pills)
+  const handleStreamingTick = useCallback(() => {
+    if (isNearBottomRef.current) {
+      messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
+    }
+  }, []);
 
-  // Hands-Free Conversation Mode Logic
-
-  // Handle input change to detect mentions
-  const handleInputChange = useCallback(
-    (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-      const newValue = e.target.value;
-      setInput(newValue);
-
-      // Detect /fill command
-      if (newValue.trim() === "/fill") {
-        openAttachmentDialog();
-        return;
-      }
-
-      // Simple mention detection — only do work if @ is present
-      const cursorPos = e.target.selectionStart;
-      if (!newValue.includes("@")) {
-        setShowMentionMenu(false);
-        return;
-      }
-
-      setCursorPosition(cursorPos);
-      const textBeforeCursor = newValue.substring(0, cursorPos);
-      const lastAtRateIndex = textBeforeCursor.lastIndexOf("@");
-
-      if (lastAtRateIndex !== -1) {
-        const isStartOrSpace =
-          lastAtRateIndex === 0 ||
-          textBeforeCursor[lastAtRateIndex - 1] === " ";
-
-        if (isStartOrSpace) {
-          const query = textBeforeCursor.substring(lastAtRateIndex + 1);
-          if (!query.includes(" ")) {
-            setMentionQuery(query);
-            setShowMentionMenu(true);
-            setMentionIndex(0);
-            return;
-          }
-        }
-      }
-
-      setShowMentionMenu(false);
+  const handleViewCanvas = useCallback(
+    (docId: string) => {
+      openPanel(docId);
     },
-    []
+    [openPanel]
   );
 
-  const selectMention = (selectedItem: any) => {
-    if (!textareaRef.current) return;
-
-    const textBeforeCursor = input.substring(0, cursorPosition);
-    const lastAtRateIndex = textBeforeCursor.lastIndexOf("@");
-
-    const prefix = input.substring(0, lastAtRateIndex);
-    const suffix = input.substring(cursorPosition);
-
-    // Use the name for the mention text
-    const mentionText = selectedItem.isSpecial
-      ? selectedItem.name
-      : selectedItem.name;
-    const newInput = `${prefix}@${mentionText} ${suffix}`;
-    setInput(newInput);
-    setShowMentionMenu(false);
-
-    // Focus back on textarea and set cursor after the mention
-    setTimeout(() => {
-      if (textareaRef.current) {
-        const newCursorPos = lastAtRateIndex + mentionText.length + 2; // +2 for @ and space
-        textareaRef.current.focus();
-        textareaRef.current.setSelectionRange(newCursorPos, newCursorPos);
+  const handleOpenCanvas = useCallback(
+    async (messageId: string | undefined, content: string) => {
+      const { intro, canvas } = splitForCanvas(content);
+      const canvasContent = canvas || content;
+      const title = extractCanvasTitle(canvasContent);
+      const convId = useChatStore.getState().currentConversationId;
+      const projectId = useChatStore
+        .getState()
+        .conversations.find((c) => c.id === convId)?.projectId;
+      const docId = await createDocument({
+        title,
+        content: canvasContent,
+        projectId,
+        conversationId: convId ?? undefined,
+      });
+      if (messageId) {
+        await linkMessageToCanvas(messageId, docId, intro);
       }
-    }, 0);
-  };
+    },
+    [createDocument, linkMessageToCanvas]
+  );
 
   // Strip <think>...</think> blocks from any string
   const stripThinking = (text: string) =>
@@ -565,8 +453,9 @@ export function ChatWindow() {
   // Auto-generate title for active conversation after first exchange
   useEffect(() => {
     if (!currentConversationId || generatingTitleRef.current) return;
-    const msgs = getCurrentMessages();
-    const conv = getCurrentConversation();
+    const state = useChatStore.getState();
+    const msgs = state.getCurrentMessages();
+    const conv = state.getCurrentConversation();
     if (!isLoading && msgs.length >= 2 && conv?.title === "New Conversation") {
       generatingTitleRef.current = true;
       const userMsg = msgs.find((m) => m.role === "user")?.content ?? "";
@@ -580,7 +469,7 @@ export function ChatWindow() {
     }
   }, [messages.length, isLoading, currentConversationId, generateTitleFor]);
 
-  // Hourly catch-up: retitle any "New Conversation" that has messages
+  // Hourly catch-up: retitle any "New Conversation" that has messages (deferred so startup stays snappy)
   useEffect(() => {
     const retitleStale = async () => {
       if (!settings.nebiusApiKey) return;
@@ -606,9 +495,14 @@ export function ChatWindow() {
         }
       }
     };
-    retitleStale();
+    const initialTimer = setTimeout(() => {
+      void retitleStale();
+    }, 20_000);
     const interval = setInterval(retitleStale, 60 * 60 * 1000); // every hour
-    return () => clearInterval(interval);
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
   }, [settings.nebiusApiKey, generateTitleFor]);
 
   // Auto-route structured AI responses to canvas
@@ -618,7 +512,8 @@ export function ChatWindow() {
     prevIsLoadingRef.current = isLoading;
 
     if (wasLoading && !isLoading && currentConversationId) {
-      const msgs = getCurrentMessages();
+      const state = useChatStore.getState();
+      const msgs = state.getCurrentMessages();
       const lastMsg = msgs[msgs.length - 1];
       if (
         lastMsg?.role === "assistant" &&
@@ -626,14 +521,15 @@ export function ChatWindow() {
         shouldAutoCanvas(lastMsg.content)
       ) {
         const { intro, canvas } = splitForCanvas(lastMsg.content);
-        const title = extractCanvasTitle(canvas || lastMsg.content);
+        const canvasContent = canvas || lastMsg.content;
+        const title = extractCanvasTitle(canvasContent);
         const msgId = lastMsg.id;
-        const projectId = conversations.find(
+        const projectId = state.conversations.find(
           (c) => c.id === currentConversationId
         )?.projectId;
         createDocument({
           title,
-          content: canvas || lastMsg.content,
+          content: canvasContent,
           projectId,
           conversationId: currentConversationId,
         }).then((docId) => {
@@ -641,159 +537,103 @@ export function ChatWindow() {
         });
       }
     }
-  }, [isLoading, currentConversationId]);
+  }, [isLoading, currentConversationId, createDocument, linkMessageToCanvas]);
 
-  // Listen for canvas:template-prompt events from CanvasPanel
-  useEffect(() => {
-    const handler = (e: CustomEvent<{ prompt: string }>) => {
-      setInput(e.detail.prompt);
-    };
-    window.addEventListener("canvas:template-prompt", handler as EventListener);
-    return () =>
-      window.removeEventListener(
-        "canvas:template-prompt",
-        handler as EventListener
-      );
-  }, []);
+  const handleSend = useCallback(
+    async (rawInput: string, targetPersonas: string[]) => {
+      if (
+        (!rawInput.trim() && !pendingAttachment) ||
+        !currentConversationId ||
+        isLoading
+      )
+        return;
 
-  const handleSend = async () => {
-    if (
-      (!input.trim() && !pendingAttachment) ||
-      !currentConversationId ||
-      isLoading
-    )
-      return;
+      let message = rawInput.trim();
 
-    // If input is /fill with optional text, open file dialog
-    const fillMatch = input.trim().match(/^\/fill\s*(.*)/);
-    if (fillMatch && !pendingAttachment) {
-      const remainingText = fillMatch[1]?.trim() || "";
-      if (remainingText) setInput(remainingText);
-      else setInput("");
-      openAttachmentDialog();
-      return;
-    }
+      // ---------- Form-fill path (local only -- PII never leaves the machine) ----------
+      if (formFill.isProcessing) {
+        return;
+      }
 
-    let message = input.trim();
-    const targetPersonas = [...mentionedPersonas]; // Copy before clearing
+      if (pendingAttachment?.isFormFill) {
+        const attachment = pendingAttachment;
+        const userContent = message || `Fill this form: ${attachment.filename}`;
 
-    // ---------- Form-fill path (local only -- PII never leaves the machine) ----------
-    if (formFill.isProcessing) {
-      return; // Already processing a form
-    }
+        await addMessage(currentConversationId, {
+          conversationId: currentConversationId,
+          role: "user",
+          content: userContent,
+          privacyLevel: "local-only",
+          attachments: [attachment],
+        });
 
-    if (pendingAttachment?.isFormFill) {
+        setPendingAttachment(null);
+
+        const msgs = useChatStore.getState().messages;
+        const userMsgs =
+          msgs[currentConversationId]?.filter((m) => m.role === "user") || [];
+        const lastUserMsgId = userMsgs[userMsgs.length - 1]?.id || "unknown";
+        formFill.startPipeline(currentConversationId, lastUserMsgId, attachment);
+        return;
+      }
+
       const attachment = pendingAttachment;
-      const userContent = message || `Fill this form: ${attachment.filename}`;
-
-      // Add a user message to the chat so the user sees their request
-      await addMessage(currentConversationId, {
-        conversationId: currentConversationId,
-        role: "user",
-        content: userContent,
-        privacyLevel: "local-only",
-        attachments: [attachment],
-      });
-
-      setInput("");
-      setPendingAttachment(null);
-
-      // Start form-fill pipeline (runs async, errors handled via store.error state)
-      const msgs = useChatStore.getState().messages;
-      const userMsgs =
-        msgs[currentConversationId]?.filter((m) => m.role === "user") || [];
-      const lastUserMsgId = userMsgs[userMsgs.length - 1]?.id || "unknown";
-      formFill.startPipeline(currentConversationId, lastUserMsgId, attachment);
-      return; // Skip regular sendMessage flow -- no data sent to cloud
-    }
-
-    // If non-form-fill attachment is present, include its content with the message
-    const attachment = pendingAttachment;
-    const attachmentForMessage = attachment ? [attachment] : undefined;
-    if (attachment) {
-      // Context mode: append document content
-      message = `${message}
+      const attachmentForMessage = attachment ? [attachment] : undefined;
+      if (attachment) {
+        message = `${message}
 
 ---
 Attached document (${attachment.filename}):
 ${attachment.textContent}`;
-      setPendingAttachment(null);
-    }
+        setPendingAttachment(null);
+      }
 
-    setInput("");
-    setMentionedPersonas([]);
+      setTimeout(() => startFirstSendTour(), 600);
 
-    // Trigger first-send tour after a short delay so the message appears first
-    setTimeout(() => startFirstSendTour(), 600);
-
-    // If multiple personas mentioned, use multi-persona flow
-    if (targetPersonas.length > 1) {
-      await sendMultiPersonaMessage(
-        message,
-        targetPersonas,
-        attachmentForMessage
-      );
-    } else {
-      // Single persona or no mention - use regular flow
-      // Pass the single mentioned persona if available
-      await sendMessage(
-        message,
-        targetPersonas.length === 1 ? targetPersonas : undefined,
-        attachmentForMessage
-      );
-    }
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    // Handle menu navigation
-    if (showMentionMenu && filteredPersonas.length > 0) {
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setMentionIndex((prev) =>
-          prev > 0 ? prev - 1 : filteredPersonas.length - 1
+      if (targetPersonas.length > 1) {
+        await sendMultiPersonaMessage(
+          message,
+          targetPersonas,
+          attachmentForMessage
         );
-        return;
-      }
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setMentionIndex((prev) =>
-          prev < filteredPersonas.length - 1 ? prev + 1 : 0
+      } else {
+        await sendMessage(
+          message,
+          targetPersonas.length === 1 ? targetPersonas : undefined,
+          attachmentForMessage
         );
-        return;
       }
-      if (e.key === "Enter" || e.key === "Tab") {
-        e.preventDefault();
-        selectMention(filteredPersonas[mentionIndex]);
-        return;
-      }
-      if (e.key === "Escape") {
-        setShowMentionMenu(false);
-        return;
-      }
-    }
-
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      handleSend();
-    }
-  };
+    },
+    [
+      pendingAttachment,
+      currentConversationId,
+      isLoading,
+      formFill,
+      addMessage,
+      startFirstSendTour,
+      sendMultiPersonaMessage,
+      sendMessage,
+    ]
+  );
 
   // Privacy mode pill handler
-  const handlePrivacyModeSelect = (mode: "local" | "hybrid" | "cloud") => {
-    setPrivacyMode(mode);
-    // Also sync the current conversation's modelId to the model for this mode
-    if (currentConversationId) {
-      const { settings: s, ollamaModels } = useSettingsStore.getState();
-      const modelId =
-        mode === "local"
-          ? (ollamaModels.find((m) => m.apiModelId === s.localModeModel)?.id ??
-            ollamaModels[0]?.id)
-          : mode === "hybrid"
-            ? s.hybridModeModel
-            : s.cloudModeModel;
-      if (modelId) updateConversationModel(currentConversationId, modelId);
-    }
-  };
+  const handlePrivacyModeSelect = useCallback(
+    (mode: "local" | "hybrid" | "cloud") => {
+      setPrivacyMode(mode);
+      if (currentConversationId) {
+        const { settings: s, ollamaModels } = useSettingsStore.getState();
+        const modelId =
+          mode === "local"
+            ? (ollamaModels.find((m) => m.apiModelId === s.localModeModel)?.id ??
+              ollamaModels[0]?.id)
+            : mode === "hybrid"
+              ? s.hybridModeModel
+              : s.cloudModeModel;
+        if (modelId) updateConversationModel(currentConversationId, modelId);
+      }
+    },
+    [setPrivacyMode, currentConversationId, updateConversationModel]
+  );
 
   // --- Attachment & drag-drop handlers ---
 
@@ -1111,7 +951,11 @@ ${attachment.textContent}`;
       )}
 
       {/* Messages Area - Centered */}
-      <div className="flex-1 overflow-y-auto">
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleScroll}
+        className="flex-1 overflow-y-auto"
+      >
         <div className="mx-auto max-w-3xl w-full min-h-full flex flex-col pt-8 pb-64">
           {!messages.length ? (
             // Empty State
@@ -1144,13 +988,10 @@ ${attachment.textContent}`;
                 // Derive canvas entry from persisted message fields
                 const canvasDocId = message.canvasDocId;
                 const canvasTitle = canvasDocId
-                  ? (getDocumentsByConversation(
-                      currentConversationId ?? ""
-                    ).find((d) => d.id === canvasDocId)?.title ??
-                    "Canvas Document")
+                  ? (canvasTitleMap.get(canvasDocId) ?? "Canvas Document")
                   : undefined;
                 return (
-                  <div key={message.id}>
+                  <div key={message.id} style={MESSAGE_ROW_STYLE}>
                     <MessageBubble
                       id={message.id}
                       role={message.role}
@@ -1169,73 +1010,21 @@ ${attachment.textContent}`;
                       consultedConceptIds={message.consultedConceptIds}
                       consultedConcepts={message.consultedConcepts}
                       quota={message.quota}
+                      canvasDocId={canvasDocId}
                       canvasDocTitle={canvasTitle}
                       canvasIntro={message.canvasIntro}
-                      onViewCanvas={
-                        canvasDocId ? () => openPanel(canvasDocId) : undefined
-                      }
-                      onOpenCanvas={
-                        canvasDocId
-                          ? undefined
-                          : async (content) => {
-                              const { intro, canvas } = splitForCanvas(content);
-                              const canvasContent = canvas || content;
-                              const title = extractCanvasTitle(canvasContent);
-                              const projectId = conversations.find(
-                                (c) => c.id === currentConversationId
-                              )?.projectId;
-                              const docId = await createDocument({
-                                title,
-                                content: canvasContent,
-                                projectId,
-                                conversationId:
-                                  currentConversationId ?? undefined,
-                              });
-                              if (message.id) {
-                                linkMessageToCanvas(message.id, docId, intro);
-                              }
-                            }
-                      }
+                      onViewCanvas={canvasDocId ? handleViewCanvas : undefined}
+                      onOpenCanvas={canvasDocId ? undefined : handleOpenCanvas}
                     />
                   </div>
                 );
               })}
-              {streamingContent && (
-                <div className="animate-fade-in">
-                  <MessageBubble
-                    role="assistant"
-                    content={streamingContent.replace(
-                      /<think>[\s\S]*?<\/think>/gi,
-                      ""
-                    )}
-                    isStreaming
-                    personaName={persona?.name}
-                    personaIcon={persona?.icon}
-                    personaBackendMode={getBackendMode(persona)}
-                  />
-                </div>
-              )}
-              {isLoading && !streamingContent && (
-                <div className="flex gap-4 px-4 py-3 animate-fade-in">
-                  <div className="h-10 w-10 rounded-full bg-gradient-to-br from-[hsl(var(--secondary))] to-[hsl(var(--muted))] flex items-center justify-center text-lg">
-                    {persona?.icon || "🤖"}
-                  </div>
-                  <div className="flex items-center gap-1.5 pt-3">
-                    <div
-                      className="h-2 w-2 bg-[hsl(var(--primary))] rounded-full animate-bounce"
-                      style={{ animationDelay: "0ms" }}
-                    />
-                    <div
-                      className="h-2 w-2 bg-[hsl(var(--primary))] rounded-full animate-bounce"
-                      style={{ animationDelay: "150ms" }}
-                    />
-                    <div
-                      className="h-2 w-2 bg-[hsl(var(--primary))] rounded-full animate-bounce"
-                      style={{ animationDelay: "300ms" }}
-                    />
-                  </div>
-                </div>
-              )}
+              <StreamingMessageBubble
+                personaName={persona?.name}
+                personaIcon={persona?.icon}
+                personaBackendMode={getBackendMode(persona)}
+                onStreamingTick={handleStreamingTick}
+              />
               {/* Form Fill Progress */}
               {formFill.isProcessing && formFill.currentFormFill && (
                 <div className="animate-fade-in">
@@ -1327,7 +1116,7 @@ ${attachment.textContent}`;
                 attributesCount={pendingReview.processed.attributes_count}
                 privacyInfo={pendingReview.processed.info}
                 piiReport={pendingReview.piiReport}
-                historyMessages={getCurrentMessages().map((m) => {
+                historyMessages={messages.map((m) => {
                   // Show redacted content so user sees what cloud actually receives
                   let content = m.content;
                   const { settings } = useSettingsStore.getState();
@@ -1344,18 +1133,17 @@ ${attachment.textContent}`;
                   return { role: m.role as "user" | "assistant", content };
                 })}
                 canvasDocs={
-                  currentConversationId
-                    ? getDocumentsByConversation(currentConversationId).map(
-                        (d) => ({ id: d.id, title: d.title })
-                      )
-                    : []
+                  Array.from(canvasTitleMap.entries()).map(([id, title]) => ({
+                    id,
+                    title,
+                  }))
                 }
                 onApprove={(editedPrompt, opts) =>
                   void approveAndSend(editedPrompt, opts)
                 }
                 onCancel={() => {
                   const original = cancelReview();
-                  if (original) setInput(original);
+                  if (original) composerRef.current?.setInput(original);
                 }}
               />
             </div>
@@ -1399,296 +1187,26 @@ ${attachment.textContent}`;
             </div>
           )}
 
-          {/* Floating Input Box */}
-          <div
-            className={`relative border border-[hsl(var(--border))] bg-[hsl(var(--surface-2))] rounded-2xl focus-within:border-[hsl(var(--ring)/0.4)] focus-within:ring-2 focus-within:ring-[hsl(var(--ring)/0.08)] focus-within:shadow-[var(--shadow-md)] shadow-[var(--shadow)] ${pendingReview ? "opacity-40 pointer-events-none" : ""}`}
-          >
-            {/* Mentioned Personas Bar */}
-            {mentionedPersonas.length > 0 && (
-              <div className="absolute -top-10 left-0 right-0 flex items-center gap-2 px-4">
-                <span className="text-xs text-[hsl(var(--muted-foreground))]">
-                  Sending to:
-                </span>
-                <div className="flex items-center gap-1 flex-wrap">
-                  {mentionedPersonas.map((id) => {
-                    const p = personas.find((persona) => persona.id === id);
-                    if (!p) return null;
-                    return (
-                      <span
-                        key={id}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[hsl(var(--primary)/0.1)] text-[hsl(var(--primary))] text-xs font-medium"
-                      >
-                        <span>{p.icon}</span>
-                        <span>{p.name}</span>
-                        <span className="opacity-60">{getPrivacyIcon(p)}</span>
-                      </span>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* Mention Menu */}
-            {showMentionMenu && filteredPersonas.length > 0 && (
-              <div className="absolute bottom-full left-0 mb-2 w-72 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] shadow-2xl overflow-hidden animate-slide-up z-20">
-                <div className="px-3 py-2 border-b border-[hsl(var(--border)/0.5)] bg-[hsl(var(--secondary)/0.3)]">
-                  <span className="text-xs font-medium text-[hsl(var(--muted-foreground))]">
-                    Mention a persona
-                  </span>
-                </div>
-                <div className="p-1 max-h-64 overflow-y-auto">
-                  {filteredPersonas.map((p: any, i) => (
-                    <button
-                      key={p.id}
-                      onClick={() => selectMention(p)}
-                      className={`w-full text-left px-3 py-2.5 rounded-lg text-sm flex items-center gap-3 transition-colors ${
-                        i === mentionIndex
-                          ? "bg-[hsl(var(--accent))] text-[hsl(var(--accent-foreground))]"
-                          : "hover:bg-[hsl(var(--secondary))] text-[hsl(var(--foreground))]"
-                      }`}
-                    >
-                      <span className="text-lg">{p.icon}</span>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="font-medium truncate">{p.name}</span>
-                          {!p.isSpecial && (
-                            <span className="text-xs opacity-60">
-                              {getPrivacyIcon(p)}
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-xs opacity-60 truncate">
-                          {p.description}
-                        </p>
-                      </div>
-                      {i === mentionIndex && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--secondary))] opacity-70">
-                          ↵
-                        </span>
-                      )}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Privacy Mode Pills */}
-            <div
-              className="absolute -top-4 left-4 z-10 flex items-center gap-1.5"
-              data-tour="model-selector"
-            >
-              {[
-                {
-                  mode: "local" as const,
-                  icon: Lock,
-                  label: "Local",
-                  activeCls:
-                    "border-green-600/40 bg-green-500/12 text-green-700 dark:text-green-400 dark:border-green-500/40 privacy-pill-active",
-                  modelLabel: (() => {
-                    const m = useSettingsStore
-                      .getState()
-                      .ollamaModels.find(
-                        (m) => m.apiModelId === settings.localModeModel
-                      );
-                    return (
-                      m?.name?.replace(/^Qwen3(?:\.\d+)?\s*/, "") ||
-                      settings.localModeModel
-                    );
-                  })(),
-                },
-                {
-                  mode: "hybrid" as const,
-                  icon: ShieldCheck,
-                  label: "Hybrid",
-                  activeCls:
-                    "border-[hsl(var(--primary)/0.4)] bg-[hsl(var(--primary)/0.1)] text-[hsl(var(--primary))] privacy-pill-active",
-                  modelLabel: (() => {
-                    const m = useSettingsStore
-                      .getState()
-                      .getModelById(settings.hybridModeModel);
-                    return (
-                      m?.name?.replace(/^Qwen3\s*/, "") ||
-                      settings.hybridModeModel
-                    );
-                  })(),
-                },
-                {
-                  mode: "cloud" as const,
-                  icon: Zap,
-                  label: "Cloud",
-                  activeCls:
-                    "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400 dark:border-amber-500/40 privacy-pill-active",
-                  modelLabel: (() => {
-                    const m = useSettingsStore
-                      .getState()
-                      .getModelById(settings.cloudModeModel);
-                    return (
-                      m?.name?.replace(/^Qwen3\s*/, "") ||
-                      settings.cloudModeModel
-                    );
-                  })(),
-                },
-              ].map(({ mode, icon: Icon, label, activeCls, modelLabel }) => {
-                const isActive = activePrivacyMode === mode;
-                const isDimmed = activePrivacyMode === "custom";
-                return (
-                  <button
-                    key={mode}
-                    onClick={() => handlePrivacyModeSelect(mode)}
-                    className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold shadow-sm active:scale-[0.97] ${
-                      isActive
-                        ? activeCls
-                        : isDimmed
-                          ? "border-[hsl(var(--border)/0.3)] bg-[hsl(var(--card)/0.5)] text-[hsl(var(--muted-foreground)/0.4)] hover:text-[hsl(var(--muted-foreground))]"
-                          : "border-[hsl(var(--border)/0.5)] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:border-[hsl(var(--ring)/0.4)] hover:shadow-md"
-                    }`}
-                    title={
-                      mode === "local"
-                        ? "All processing on your device — maximum privacy"
-                        : mode === "hybrid"
-                          ? "PII redacted locally, then sent to cloud LLM"
-                          : "Direct to cloud API — fastest"
-                    }
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span className="leading-none">{label}</span>
-                    <span className="text-[10px] opacity-50 leading-none font-medium">
-                      {modelLabel}
-                    </span>
-                  </button>
-                );
-              })}
-              {activePrivacyMode === "custom" && (
-                <span className="flex items-center gap-1.5 rounded-lg border-2 border-[hsl(var(--violet)/0.4)] bg-[hsl(var(--violet)/0.1)] text-[hsl(var(--violet))] px-3 py-1.5 text-xs font-semibold shadow-sm privacy-pill-active">
-                  <Settings2 className="h-3.5 w-3.5" />
-                  <span className="leading-none">Custom</span>
-                </span>
-              )}
-            </div>
-
-            <div className="flex flex-col">
-              <textarea
-                ref={textareaRef}
-                data-tour="chat-input"
-                data-testid="chat-input"
-                value={input}
-                onChange={handleInputChange}
-                onKeyDown={handleKeyDown}
-                placeholder="Message your assistant... (Type @ to mention)"
-                className="w-full max-h-48 bg-transparent px-5 py-5 pt-6 text-sm focus:outline-none resize-none placeholder:text-[hsl(var(--muted-foreground)/0.4)]"
-                rows={1}
-                style={{ minHeight: "64px" }}
-              />
-
-              <div className="flex items-center justify-between px-4 pb-4">
-                <div className="flex items-center gap-2">
-                  {/* Redaction badge + hint (always visible when idle) */}
-                  {privacyStatus.mode === "idle" && (
-                    <div
-                      className="hidden sm:flex items-center gap-1.5 flex-wrap"
-                      data-tour="privacy-badge"
-                    >
-                      {/* Custom redaction terms badge */}
-                      {customTermsCount > 0 && (
-                        <span
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-pink-500/10 text-pink-500"
-                          title={`${customTermsCount} custom redaction term${customTermsCount !== 1 ? "s" : ""} will be applied before cloud sends`}
-                        >
-                          <svg
-                            width="10"
-                            height="10"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="2.5"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                          >
-                            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10" />
-                          </svg>
-                          <span>{customTermsCount}</span>
-                        </span>
-                      )}
-
-                      <span className="text-[10px] text-[hsl(var(--muted-foreground)/0.3)]">
-                        Shift+Enter new line
-                      </span>
-                    </div>
-                  )}
-
-                  {/* Privacy Status Indicator (during processing) */}
-                  {privacyStatus.mode !== "idle" && (
-                    <span
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium transition-all ${
-                        privacyStatus.mode === "processing"
-                          ? "bg-[hsl(var(--primary)/0.1)] text-[hsl(var(--primary))] animate-pulse"
-                          : privacyStatus.mode === "pending_review"
-                            ? "bg-amber-500/10 text-amber-400 animate-pulse"
-                            : privacyStatus.mode === "local"
-                              ? "bg-green-500/10 text-green-400"
-                              : privacyStatus.mode === "attributes_only"
-                                ? "bg-green-500/10 text-green-400"
-                                : privacyStatus.mode === "anonymized"
-                                  ? "bg-[hsl(var(--primary)/0.1)] text-[hsl(var(--primary))]"
-                                  : privacyStatus.mode === "blocked"
-                                    ? "bg-red-500/10 text-red-400"
-                                    : "bg-yellow-500/10 text-yellow-400"
-                      }`}
-                      title={privacyStatus.explanation}
-                    >
-                      <span>{privacyStatus.icon}</span>
-                      <span>{privacyStatus.label}</span>
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <AttachmentButton
-                    onFileSelected={(att) => {
-                      setAttachError(null);
-                      setPendingAttachment(att);
-                    }}
-                    onError={(msg) => setAttachError(msg)}
-                    disabled={isLoading}
-                  />
-
-                  <button
-                    onClick={handleSend}
-                    data-testid="chat-send"
-                    aria-label="Send"
-                    disabled={
-                      (!input.trim() && !pendingAttachment) || isLoading
-                    }
-                    className={`flex items-center justify-center h-10 w-10 rounded-xl ${
-                      input.trim() || pendingAttachment
-                        ? "bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] shadow-md shadow-[hsl(var(--primary)/0.25)] hover:shadow-lg hover:shadow-[hsl(var(--primary)/0.3)] active:scale-93 active:shadow-sm"
-                        : "bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground)/0.4)] cursor-not-allowed"
-                    }`}
-                  >
-                    <Send className="h-4 w-4" />
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <p className="mt-4 text-center text-[11px] text-[hsl(var(--muted-foreground)/0.5)]">
-            {activePrivacyMode === "local"
-              ? "🔒 Local — all data stays on your machine"
-              : activePrivacyMode === "hybrid"
-                ? "🛡️ Hybrid — PII redacted locally, then cloud LLM"
-                : activePrivacyMode === "custom"
-                  ? "⚙️ Custom — persona-specific routing"
-                  : "⚡ Cloud — direct to Nebius"}
-            {customTermsCount > 0 && (
-              <span className="text-pink-500">
-                {" "}
-                · {customTermsCount} custom redaction
-                {customTermsCount !== 1 ? "s" : ""} active
-              </span>
-            )}
-            {" · "}AI can make mistakes. Please verify important information.
-          </p>
+          <ChatComposer
+            ref={composerRef}
+            onSend={handleSend}
+            onOpenAttachmentDialog={openAttachmentDialog}
+            hasPendingAttachment={!!pendingAttachment}
+            onAttachmentSelected={(att) => {
+              setAttachError(null);
+              setPendingAttachment(att);
+            }}
+            onAttachmentError={(msg) => setAttachError(msg)}
+            isLoading={isLoading}
+            hasPendingReview={!!pendingReview}
+            activePrivacyMode={activePrivacyMode}
+            onPrivacyModeSelect={handlePrivacyModeSelect}
+            privacyStatus={privacyStatus}
+            customTermsCount={customTermsCount}
+            personas={personas}
+            visiblePersonas={visiblePersonas}
+            currentPersona={persona}
+          />
         </div>
       </div>
     </div>

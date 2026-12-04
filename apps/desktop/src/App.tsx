@@ -1,26 +1,44 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useSettingsStore, useChatStore, useCanvasStore } from "@/stores";
 import { Sidebar } from "@/components/chat/Sidebar";
 import { ChatWindow } from "@/components/chat/ChatWindow";
 import { ContextPanel } from "@/components/contexts/ContextPanel";
-import { SettingsDialog } from "@/components/settings/SettingsDialog";
 import { Drawer } from "@/components/layout/Drawer";
 import { BottomSheet } from "@/components/layout/BottomSheet";
 import { MobileHeader } from "@/components/layout/MobileHeader";
 import { WorkspaceLayout } from "@/components/layout/WorkspaceLayout";
 import { useGlobalShortcut } from "@/hooks/useGlobalShortcut";
 import { useIsMobile } from "@/hooks/useMediaQuery";
-import { DocumentUploadWidget } from "@/components/pii/DocumentUploadWidget";
 import { useProfileStore } from "@/stores/profiles";
 import { useWizardStore } from "@/stores/wizard";
-import { SetupWizard } from "@/components/wizard/SetupWizard";
-import { SupportChat } from "@/components/support/SupportChat";
 import { UpdateNotification } from "@/components/updater/UpdateNotification";
 import { LegalDisclaimer } from "@/components/legal/LegalDisclaimer";
 import { useAppTour } from "@/hooks/useAppTour";
 import { BRAND } from "@/config/branding";
 import { BRAND_DEFAULTS } from "@/config/defaults";
+import { perfMeasure } from "@/utils/perf";
 import "@/styles/tour.css";
+
+const SettingsDialog = lazy(() =>
+  import("@/components/settings/SettingsDialog").then((m) => ({
+    default: m.SettingsDialog,
+  }))
+);
+const SetupWizard = lazy(() =>
+  import("@/components/wizard/SetupWizard").then((m) => ({
+    default: m.SetupWizard,
+  }))
+);
+const SupportChat = lazy(() =>
+  import("@/components/support/SupportChat").then((m) => ({
+    default: m.SupportChat,
+  }))
+);
+const DocumentUploadWidget = lazy(() =>
+  import("@/components/pii/DocumentUploadWidget").then((m) => ({
+    default: m.DocumentUploadWidget,
+  }))
+);
 
 function LoadingScreen() {
   return (
@@ -34,16 +52,26 @@ function LoadingScreen() {
 }
 
 function MainApp() {
-  const { settings } = useSettingsStore();
-  const { isInitialized: chatInitialized, initialize: initChat, currentConversationId } = useChatStore();
-  const { initialize: initCanvas, isInitialized: canvasInitialized } = useCanvasStore();
-  const { isUploadModalOpen, setUploadModalOpen, people } = useProfileStore();
-  const { wizardCompleted, showWizard, completeWizard } = useWizardStore();
+  const theme = useSettingsStore((s) => s.settings.theme);
+  const nebiusApiKey = useSettingsStore((s) => s.settings.nebiusApiKey);
+  const airplaneMode = useSettingsStore((s) => s.settings.airplaneMode);
+  const chatInitialized = useChatStore((s) => s.isInitialized);
+  const initChat = useChatStore((s) => s.initialize);
+  const currentConversationId = useChatStore((s) => s.currentConversationId);
+  const initCanvas = useCanvasStore((s) => s.initialize);
+  const canvasInitialized = useCanvasStore((s) => s.isInitialized);
+  const isUploadModalOpen = useProfileStore((s) => s.isUploadModalOpen);
+  const setUploadModalOpen = useProfileStore((s) => s.setUploadModalOpen);
+  const people = useProfileStore((s) => s.people);
+  const wizardCompleted = useWizardStore((s) => s.wizardCompleted);
+  const showWizard = useWizardStore((s) => s.showWizard);
+  const completeWizard = useWizardStore((s) => s.completeWizard);
   const { startTour, tourCompleted } = useAppTour();
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isContextPanelOpen, setIsContextPanelOpen] = useState(false);
   const [isSupportOpen, setIsSupportOpen] = useState(false);
+  const measuredInteractiveRef = useRef(false);
 
   const isMobile = useIsMobile();
 
@@ -54,6 +82,9 @@ function MainApp() {
   useEffect(() => {
     if (!chatInitialized) {
       initChat();
+    } else if (!measuredInteractiveRef.current) {
+      measuredInteractiveRef.current = true;
+      perfMeasure("app:interactive", "app:boot");
     }
   }, [chatInitialized, initChat]);
 
@@ -66,19 +97,19 @@ function MainApp() {
   useEffect(() => {
     const root = document.documentElement;
 
-    if (settings.theme === "system") {
+    if (theme === "system") {
       const prefersDark = window.matchMedia(
         "(prefers-color-scheme: dark)"
       ).matches;
       root.classList.toggle("dark", prefersDark);
     } else {
-      root.classList.toggle("dark", settings.theme === "dark");
+      root.classList.toggle("dark", theme === "dark");
     }
-  }, [settings.theme]);
+  }, [theme]);
 
   // Listen for system theme changes
   useEffect(() => {
-    if (settings.theme !== "system") return;
+    if (theme !== "system") return;
 
     const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
     const handler = (e: MediaQueryListEvent) => {
@@ -87,7 +118,7 @@ function MainApp() {
 
     mediaQuery.addEventListener("change", handler);
     return () => mediaQuery.removeEventListener("change", handler);
-  }, [settings.theme]);
+  }, [theme]);
 
   // Trigger app tour after wizard completion (first time only)
   useEffect(() => {
@@ -99,10 +130,10 @@ function MainApp() {
 
   // Open settings automatically if no API key is set (only if wizard already completed)
   useEffect(() => {
-    if (!settings.nebiusApiKey && chatInitialized && wizardCompleted && !settings.airplaneMode) {
+    if (!nebiusApiKey && chatInitialized && wizardCompleted && !airplaneMode) {
       setIsSettingsOpen(true);
     }
-  }, [settings.nebiusApiKey, chatInitialized, wizardCompleted, settings.airplaneMode]);
+  }, [nebiusApiKey, chatInitialized, wizardCompleted, airplaneMode]);
 
   // Normattiva build: skip the wizard entirely. The Normattiva config is
   // pre-populated by BRAND_DEFAULTS (default persona, default model, default
@@ -128,7 +159,11 @@ function MainApp() {
   // gate here so any future code that calls resetWizard() on a Normattiva
   // build cannot reach the SetupWizard component.
   if ((!wizardCompleted || showWizard) && !BRAND_DEFAULTS[BRAND].hideWizard) {
-    return <SetupWizard />;
+    return (
+      <Suspense fallback={<LoadingScreen />}>
+        <SetupWizard />
+      </Suspense>
+    );
   }
 
   // Mobile Layout
@@ -175,16 +210,24 @@ function MainApp() {
         </BottomSheet>
 
         {/* Settings Dialog */}
-        <SettingsDialog
-          isOpen={isSettingsOpen}
-          onClose={() => setIsSettingsOpen(false)}
-        />
+        {isSettingsOpen && (
+          <Suspense fallback={null}>
+            <SettingsDialog
+              isOpen={isSettingsOpen}
+              onClose={() => setIsSettingsOpen(false)}
+            />
+          </Suspense>
+        )}
 
         {/* Support Chat */}
-        <SupportChat
-          isOpen={isSupportOpen}
-          onClose={() => setIsSupportOpen(false)}
-        />
+        {isSupportOpen && (
+          <Suspense fallback={null}>
+            <SupportChat
+              isOpen={isSupportOpen}
+              onClose={() => setIsSupportOpen(false)}
+            />
+          </Suspense>
+        )}
 
         {/* Document Ingestion Overlay */}
         {isUploadModalOpen && (
@@ -203,13 +246,15 @@ function MainApp() {
                     </svg>
                   </button>
                 </div>
-                <DocumentUploadWidget
-                  conversationId={currentConversationId || 'default'}
-                  existingPersons={people}
-                  onProcessComplete={() => {
-                    // Optional: close or show success
-                  }}
-                />
+                <Suspense fallback={<div className="py-8 text-center text-sm text-muted-foreground">Loading...</div>}>
+                  <DocumentUploadWidget
+                    conversationId={currentConversationId || 'default'}
+                    existingPersons={people}
+                    onProcessComplete={() => {
+                      // Optional: close or show success
+                    }}
+                  />
+                </Suspense>
               </div>
             </div>
           </div>
@@ -235,16 +280,24 @@ function MainApp() {
       />
 
       {/* Settings Dialog */}
-      <SettingsDialog
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-      />
+      {isSettingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsDialog
+            isOpen={isSettingsOpen}
+            onClose={() => setIsSettingsOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Support Chat */}
-      <SupportChat
-        isOpen={isSupportOpen}
-        onClose={() => setIsSupportOpen(false)}
-      />
+      {isSupportOpen && (
+        <Suspense fallback={null}>
+          <SupportChat
+            isOpen={isSupportOpen}
+            onClose={() => setIsSupportOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Document Ingestion Overlay */}
       {isUploadModalOpen && (
@@ -263,13 +316,15 @@ function MainApp() {
                   </svg>
                 </button>
               </div>
-              <DocumentUploadWidget
-                conversationId={currentConversationId || 'default'}
-                existingPersons={people}
-                onProcessComplete={() => {
-                  // Optional: close or show success
-                }}
-              />
+              <Suspense fallback={<div className="py-8 text-center text-sm text-muted-foreground">Loading...</div>}>
+                <DocumentUploadWidget
+                  conversationId={currentConversationId || 'default'}
+                  existingPersons={people}
+                  onProcessComplete={() => {
+                    // Optional: close or show success
+                  }}
+                />
+              </Suspense>
             </div>
           </div>
         </div>

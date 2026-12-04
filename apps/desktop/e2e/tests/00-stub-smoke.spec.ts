@@ -4,9 +4,11 @@
 
 import { test, expect } from "../fixtures/index";
 
+const APP_URL = `http://localhost:${process.env.E2E_PORT || "5173"}`;
+
 test.describe("Tauri IPC stub", () => {
   test("detect_pii returns empty entities", async ({ page }) => {
-    await page.goto("http://localhost:5173");
+    await page.goto(APP_URL);
 
     const result = await page.evaluate(async () => {
       return (window as any).__TAURI_INTERNALS__.invoke("detect_pii", {
@@ -18,7 +20,7 @@ test.describe("Tauri IPC stub", () => {
   });
 
   test("detect_pii_with_gliner returns empty array", async ({ page }) => {
-    await page.goto("http://localhost:5173");
+    await page.goto(APP_URL);
 
     const result = await page.evaluate(async () => {
       return (window as any).__TAURI_INTERNALS__.invoke(
@@ -31,7 +33,7 @@ test.describe("Tauri IPC stub", () => {
   });
 
   test("get_app_settings returns valid AppSettings", async ({ page }) => {
-    await page.goto("http://localhost:5173");
+    await page.goto(APP_URL);
 
     const result = await page.evaluate(async () => {
       return (window as any).__TAURI_INTERNALS__.invoke("get_app_settings");
@@ -45,7 +47,7 @@ test.describe("Tauri IPC stub", () => {
   });
 
   test("get_conversations returns empty array", async ({ page }) => {
-    await page.goto("http://localhost:5173");
+    await page.goto(APP_URL);
 
     const result = await page.evaluate(async () => {
       return (window as any).__TAURI_INTERNALS__.invoke("get_conversations");
@@ -57,7 +59,7 @@ test.describe("Tauri IPC stub", () => {
   test("window.__TAURI__ is present (feature detection guard)", async ({
     page,
   }) => {
-    await page.goto("http://localhost:5173");
+    await page.goto(APP_URL);
 
     const hasTauri = await page.evaluate(() => "__TAURI__" in window);
     expect(hasTauri).toBe(true);

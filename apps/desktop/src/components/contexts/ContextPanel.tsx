@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useMemo } from "react";
 import { usePersonasStore, useSettingsStore, useChatStore, useCanvasStore } from "@/stores";
 import {
   CreatePersonaDialog,
@@ -33,7 +33,8 @@ export function ContextPanel() {
   // contextId → canvasDocId so we re-open the same doc instead of creating duplicates
   const [contextDocMap, setContextDocMap] = useState<Record<string, string>>({});
 
-  const { createDocument, openPanel } = useCanvasStore();
+  const createDocument = useCanvasStore((s) => s.createDocument);
+  const openPanel = useCanvasStore((s) => s.openPanel);
 
   const handleViewContext = async (ctxId: string, name: string, content: string) => {
     if (contextDocMap[ctxId]) {
@@ -45,17 +46,23 @@ export function ContextPanel() {
     openPanel(docId);
   };
 
-  const { personas, selectedPersonaId, selectPersona } = usePersonasStore();
-  const { getModelById, getEnabledModels, settings } = useSettingsStore();
-  const {
-    contexts,
-    getCurrentConversation,
-    updateConversationModel,
-    toggleConversationContext,
-  } = useChatStore();
+  const personas = usePersonasStore((s) => s.personas);
+  const selectedPersonaId = usePersonasStore((s) => s.selectedPersonaId);
+  const selectPersona = usePersonasStore((s) => s.selectPersona);
+  const getModelById = useSettingsStore((s) => s.getModelById);
+  const getEnabledModels = useSettingsStore((s) => s.getEnabledModels);
+  const settings = useSettingsStore((s) => s.settings);
+  const contexts = useChatStore((s) => s.contexts);
+  const conversation = useChatStore((s) =>
+    s.conversations.find((c) => c.id === s.currentConversationId)
+  );
+  const updateConversationModel = useChatStore((s) => s.updateConversationModel);
+  const toggleConversationContext = useChatStore((s) => s.toggleConversationContext);
 
-  const conversation = getCurrentConversation();
-  const enabledModels = getEnabledModels();
+  const enabledModels = useMemo(
+    () => getEnabledModels(),
+    [getEnabledModels, settings.enabledModelIds, settings.privacyMode]
+  );
   const selectedModelId = conversation?.modelId || enabledModels[0]?.id;
   const selectedModel = selectedModelId ? getModelById(selectedModelId) : undefined;
 

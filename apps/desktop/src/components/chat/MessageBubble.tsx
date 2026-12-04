@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { SpeakButton } from "./VoiceButton";
 import { Bot, Copy, Check, ShieldAlert, Send, FileText, File, Lock, ShieldCheck, Zap, ClipboardPaste, Scale, ExternalLink } from "lucide-react";
@@ -7,6 +7,51 @@ import { PrivacyIndicator, PrivacyLevel } from "./PrivacyIndicator";
 import { useChatStore } from "@/stores";
 import type { FileAttachment, Citation, RateLimitInfo } from "@/types";
 import { quotaUsed } from "@/services/quota";
+import { splitMarkdownBlocks } from "@/utils/markdown-blocks";
+
+const REMARK_PLUGINS = [remarkGfm];
+
+const MARKDOWN_COMPONENTS: Components = {
+  code: ({ className, children, ...props }) => {
+    const isInline = !className;
+    return isInline ? (
+      <code className="bg-[hsl(var(--secondary))] px-1.5 py-0.5 rounded-md text-[13px] font-medium" {...props}>
+        {children}
+      </code>
+    ) : (
+      <code className={className} {...props}>
+        {children}
+      </code>
+    );
+  },
+  a: ({ children, href }) => (
+    <a
+      href={href}
+      className="text-[hsl(var(--primary))] font-medium hover:underline decoration-[hsl(var(--primary)/0.3)] underline-offset-2"
+      target="_blank"
+      rel="noreferrer"
+    >
+      {children}
+    </a>
+  ),
+  blockquote: ({ children }) => (
+    <blockquote className="border-l-4 border-[hsl(var(--primary)/0.3)] pl-4 italic text-[hsl(var(--muted-foreground))]">
+      {children}
+    </blockquote>
+  ),
+};
+
+const MemoizedMarkdownBlock = React.memo(function MemoizedMarkdownBlock({
+  content,
+}: {
+  content: string;
+}) {
+  return (
+    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
+      {content}
+    </ReactMarkdown>
+  );
+});
 
 // Backend privacy modes for personas
 export type BackendPrivacyMode = 'local' | 'hybrid' | 'cloud' | 'normattiva';
@@ -23,12 +68,14 @@ interface MessageBubbleProps {
   privacyLevel?: PrivacyLevel;
   piiTypesDetected?: string[];
   approvalStatus?: 'pending' | 'approved' | 'rejected';
-  onOpenCanvas?: (content: string) => void;
+  onOpenCanvas?: (messageId: string | undefined, content: string) => void;
+  /** Linked canvas document ID */
+  canvasDocId?: string;
   /** If set, this message was routed to canvas */
   canvasDocTitle?: string;
   /** Conversational intro text that precedes the canvas content (shown in chat) */
   canvasIntro?: string;
-  onViewCanvas?: () => void;
+  onViewCanvas?: (docId: string) => void;
   attachments?: FileAttachment[];
   /** Whether this response was enhanced by cloud delegation */
   cloudAssisted?: boolean;
@@ -133,6 +180,7 @@ export const MessageBubble = React.memo(function MessageBubble({
   piiTypesDetected,
   approvalStatus,
   onOpenCanvas,
+  canvasDocId,
   canvasDocTitle,
   canvasIntro,
   onViewCanvas,
@@ -147,12 +195,17 @@ export const MessageBubble = React.memo(function MessageBubble({
   const isUser = role === "user";
   const [copied, setCopied] = useState(false);
   const [showThinking, setShowThinking] = useState(false);
-  const { approveMessage } = useChatStore();
+  const approveMessage = useChatStore((s) => s.approveMessage);
   const backendPrivacy = getBackendPrivacyIcon(personaBackendMode);
 
   const { thinking, mainContent } = useMemo(
     () => parseThinkingContent(content),
     [content]
+  );
+
+  const streamedBlocks = useMemo(
+    () => (isStreaming ? splitMarkdownBlocks(mainContent) : null),
+    [isStreaming, mainContent]
   );
 
   const handleCopy = () => {
@@ -327,7 +380,7 @@ export const MessageBubble = React.memo(function MessageBubble({
                 {/* Intro text (conversational part before the structured content) */}
                 {canvasIntro && (
                   <div className="px-4 pb-2 prose prose-neutral dark:prose-invert max-w-none prose-p:leading-relaxed prose-p:my-0 text-[13px]">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                    <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>
                       {canvasIntro}
                     </ReactMarkdown>
                   </div>
@@ -339,9 +392,9 @@ export const MessageBubble = React.memo(function MessageBubble({
                   <p className="flex-1 min-w-0 text-[12px] font-medium text-[hsl(var(--foreground-muted))] truncate">
                     {canvasDocTitle}
                   </p>
-                  {onViewCanvas && (
+                  {onViewCanvas && canvasDocId && (
                     <button
-                      onClick={onViewCanvas}
+                      onClick={() => onViewCanvas(canvasDocId)}
                       className="flex-shrink-0 text-[11px] px-2.5 py-1 rounded-lg
                         bg-[hsl(var(--violet)/0.12)] text-[hsl(var(--violet))]
                         hover:bg-[hsl(var(--violet)/0.22)] transition-colors font-medium"
@@ -358,40 +411,18 @@ export const MessageBubble = React.memo(function MessageBubble({
                   data-testid="message-content"
                   className="px-4 pb-3 prose prose-neutral dark:prose-invert max-w-none prose-p:leading-relaxed prose-p:my-3 prose-headings:font-semibold prose-headings:mt-6 prose-headings:mb-3 prose-pre:bg-[hsl(var(--secondary))] prose-pre:border prose-pre:border-[hsl(var(--border)/0.5)] prose-pre:rounded-xl prose-pre:shadow-sm prose-code:text-[13px] prose-ul:my-3 prose-ol:my-3 prose-li:my-1"
                 >
-                  <ReactMarkdown
-                    remarkPlugins={[remarkGfm]}
-                    components={{
-                      code: ({ className, children, ...props }) => {
-                        const isInline = !className;
-                        return isInline ? (
-                          <code className="bg-[hsl(var(--secondary))] px-1.5 py-0.5 rounded-md text-[13px] font-medium" {...props}>
-                            {children}
-                          </code>
-                        ) : (
-                          <code className={className} {...props}>
-                            {children}
-                          </code>
-                        );
-                      },
-                      a: ({ children, href }) => (
-                        <a
-                          href={href}
-                          className="text-[hsl(var(--primary))] font-medium hover:underline decoration-[hsl(var(--primary)/0.3)] underline-offset-2"
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          {children}
-                        </a>
-                      ),
-                      blockquote: ({ children }) => (
-                        <blockquote className="border-l-4 border-[hsl(var(--primary)/0.3)] pl-4 italic text-[hsl(var(--muted-foreground))]">
-                          {children}
-                        </blockquote>
-                      ),
-                    }}
-                  >
-                    {mainContent}
-                  </ReactMarkdown>
+                  {streamedBlocks ? (
+                    <>
+                      {streamedBlocks.stableBlocks.map((block, idx) => (
+                        <MemoizedMarkdownBlock key={idx} content={block} />
+                      ))}
+                      {streamedBlocks.activeBlock && (
+                        <MemoizedMarkdownBlock content={streamedBlocks.activeBlock} />
+                      )}
+                    </>
+                  ) : (
+                    <MemoizedMarkdownBlock content={mainContent} />
+                  )}
                 </div>
 
                 {/* Normattiva legal citations (B1) — clickable chips linking to the article/massima */}
@@ -486,7 +517,7 @@ export const MessageBubble = React.memo(function MessageBubble({
                       </button>
                       {onOpenCanvas && (
                         <button
-                          onClick={() => onOpenCanvas(mainContent)}
+                          onClick={() => onOpenCanvas(id, mainContent)}
                           className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--primary))] transition-colors"
                           title="Open in Canvas"
                         >

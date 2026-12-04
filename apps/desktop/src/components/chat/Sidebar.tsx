@@ -35,21 +35,20 @@ export function Sidebar({ onSettingsClick, onSupportClick }: SidebarProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState("");
 
-  const {
-    conversations,
-    projects,
-    currentConversationId,
-    selectConversation,
-    createConversation,
-    deleteConversation,
-    updateConversationTitle,
-    moveToProject,
-  } = useChatStore();
+  const conversations = useChatStore((s) => s.conversations);
+  const projects = useChatStore((s) => s.projects);
+  const currentConversationId = useChatStore((s) => s.currentConversationId);
+  const selectConversation = useChatStore((s) => s.selectConversation);
+  const createConversation = useChatStore((s) => s.createConversation);
+  const deleteConversation = useChatStore((s) => s.deleteConversation);
+  const updateConversationTitle = useChatStore((s) => s.updateConversationTitle);
+  const moveToProject = useChatStore((s) => s.moveToProject);
 
-  const { documents, openPanel } = useCanvasStore();
+  const documents = useCanvasStore((s) => s.documents);
+  const openPanel = useCanvasStore((s) => s.openPanel);
 
-  const { selectedPersonaId } = usePersonasStore();
-  const { resetWizard } = useWizardStore();
+  const selectedPersonaId = usePersonasStore((s) => s.selectedPersonaId);
+  const resetWizard = useWizardStore((s) => s.resetWizard);
   const { startTour } = useAppTour();
 
   const toggleSection = (sectionId: string) => {

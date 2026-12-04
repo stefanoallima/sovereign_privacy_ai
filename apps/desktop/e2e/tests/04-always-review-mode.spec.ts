@@ -28,7 +28,7 @@ import { ChatPage } from "../pages/ChatPage";
 import { ReviewPanel } from "../pages/ReviewPanel";
 import { SettingsPage } from "../pages/SettingsPage";
 
-const APP_URL = "http://localhost:5173";
+const APP_URL = `http://localhost:${process.env.E2E_PORT || "5173"}`;
 
 // ---------------------------------------------------------------------------
 // Test 1 — Review panel shown even when no PII detected (plain message)

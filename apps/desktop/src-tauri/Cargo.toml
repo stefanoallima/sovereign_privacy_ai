@@ -36,8 +36,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 #   pnpm tauri build -- --features normattiva
 # Or, equivalently: pnpm build:normattiva (chained script in the root
 # package.json).
+# Note: Apple Silicon Metal is enabled automatically by llama-cpp-2 on macOS arm64.
+# CUDA and Vulkan remain opt-in so CI/dev builds without GPU SDKs compile cleanly.
 default = []
 cuda = ["llama-cpp-2/cuda"]
+vulkan = ["llama-cpp-2/vulkan"]
 normattiva = []
 
 [build-dependencies]
@@ -117,3 +120,9 @@ winapi = { version = "0.3", features = ["wincred", "winerror"] }
 # esaxx-rs hardcodes .static_crt(true) in its build script, causing LNK2005/LNK1169
 # when mixed with llama-cpp-sys-2 (/MD dynamic CRT). This patch changes it to /MD.
 esaxx-rs = { path = "patches/esaxx-rs" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

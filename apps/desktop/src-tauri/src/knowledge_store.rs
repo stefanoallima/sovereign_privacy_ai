@@ -1,6 +1,7 @@
 use rusqlite::{Connection, params};
 use serde::{Serialize, Deserialize};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use log::info;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,20 +34,39 @@ pub struct KbChunk {
     pub relevance_score: Option<f64>,
 }
 
+#[derive(Clone)]
 pub struct KnowledgeStore {
     db_path: PathBuf,
+    conn: Arc<Mutex<Connection>>,
 }
 
 impl KnowledgeStore {
     pub fn new(data_dir: &PathBuf) -> Result<Self, String> {
         let db_path = data_dir.join("knowledge.db");
-        let store = Self { db_path };
+        let conn = Self::open_conn(&db_path)?;
+        let store = Self {
+            db_path,
+            conn: Arc::new(Mutex::new(conn)),
+        };
         store.init_db()?;
         Ok(store)
     }
 
+    fn open_conn(db_path: &PathBuf) -> Result<Connection, String> {
+        let conn = Connection::open(db_path)
+            .map_err(|e| format!("Failed to open knowledge DB at {}: {}", db_path.display(), e))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(|e| format!("Failed to configure knowledge DB pragmas: {}", e))?;
+        Ok(conn)
+    }
+
     fn init_db(&self) -> Result<(), String> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn()?;
         conn.execute_batch("
             CREATE TABLE IF NOT EXISTS knowledge_bases (
                 id TEXT PRIMARY KEY,
@@ -94,18 +114,16 @@ impl KnowledgeStore {
         Ok(())
     }
 
-    fn connect(&self) -> Result<Connection, String> {
-        let conn = Connection::open(&self.db_path)
-            .map_err(|e| format!("Failed to open knowledge DB at {}: {}", self.db_path.display(), e))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")
-            .map_err(|e| format!("Failed to enable foreign keys: {}", e))?;
-        Ok(conn)
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        self.conn
+            .lock()
+            .map_err(|_| "Knowledge DB mutex poisoned".to_string())
     }
 
     // --- Knowledge Base CRUD ---
 
     pub fn create_kb(&self, id: &str, name: &str, description: &str) -> Result<(), String> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO knowledge_bases (id, name, description) VALUES (?1, ?2, ?3)",
             params![id, name, description],
@@ -115,7 +133,7 @@ impl KnowledgeStore {
     }
 
     pub fn list_kbs(&self) -> Result<Vec<KnowledgeBase>, String> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT kb.id, kb.name, kb.description,
                     (SELECT COUNT(*) FROM kb_documents WHERE kb_id = kb.id) as doc_count,
@@ -147,7 +165,7 @@ impl KnowledgeStore {
     }
 
     pub fn delete_kb(&self, kb_id: &str) -> Result<(), String> {
-        let mut conn = self.connect()?;
+        let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(|e| format!("Transaction failed: {}", e))?;
         tx.execute("DELETE FROM kb_chunks WHERE kb_id = ?1", params![kb_id]).ok();
         tx.execute("DELETE FROM kb_documents WHERE kb_id = ?1", params![kb_id]).ok();
@@ -161,7 +179,7 @@ impl KnowledgeStore {
     // --- Document CRUD ---
 
     pub fn add_document(&self, doc_id: &str, kb_id: &str, name: &str, file_type: &str) -> Result<(), String> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO kb_documents (id, kb_id, name, file_type) VALUES (?1, ?2, ?3, ?4)",
             params![doc_id, kb_id, name, file_type],
@@ -171,7 +189,7 @@ impl KnowledgeStore {
     }
 
     pub fn list_documents(&self, kb_id: &str) -> Result<Vec<KbDocument>, String> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT d.id, d.kb_id, d.name, d.file_type,
                     (SELECT COUNT(*) FROM kb_chunks WHERE doc_id = d.id) as chunk_count,
@@ -203,7 +221,7 @@ impl KnowledgeStore {
     }
 
     pub fn delete_document(&self, doc_id: &str) -> Result<(), String> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn()?;
         conn.execute("DELETE FROM kb_chunks WHERE doc_id = ?1", params![doc_id])
             .map_err(|e| format!("Delete doc chunks failed: {}", e))?;
         conn.execute("DELETE FROM kb_documents WHERE id = ?1", params![doc_id])
@@ -215,23 +233,29 @@ impl KnowledgeStore {
     // --- Chunk operations ---
 
     pub fn add_chunks(&self, chunks: &[(String, String, String, i64)]) -> Result<usize, String> {
-        let conn = self.connect()?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed to start chunk transaction: {}", e))?;
         let mut count = 0;
-        for (doc_id, kb_id, text, position) in chunks {
-            conn.execute(
-                "INSERT INTO kb_chunks (doc_id, kb_id, text, position) VALUES (?1, ?2, ?3, ?4)",
-                params![doc_id, kb_id, text, position],
-            ).map_err(|e| format!("Add chunk failed: {}", e))?;
-            count += 1;
+        {
+            let mut stmt = tx
+                .prepare_cached("INSERT INTO kb_chunks (doc_id, kb_id, text, position) VALUES (?1, ?2, ?3, ?4)")
+                .map_err(|e| format!("Failed to prepare chunk insert: {}", e))?;
+            for (doc_id, kb_id, text, position) in chunks {
+                stmt.execute(params![doc_id, kb_id, text, position])
+                    .map_err(|e| format!("Add chunk failed: {}", e))?;
+                count += 1;
+            }
         }
+        tx.commit()
+            .map_err(|e| format!("Failed to commit chunk transaction: {}", e))?;
         info!("Added {} chunks", count);
         Ok(count)
     }
 
     /// Search chunks using FTS5 across specified knowledge bases.
     pub fn search_chunks(&self, query: &str, kb_ids: &[String], top_k: usize) -> Result<Vec<KbChunk>, String> {
-        let conn = self.connect()?;
-
         let clean_query: String = query.chars()
             .filter(|c| c.is_alphanumeric() || c.is_whitespace())
             .collect();
@@ -243,6 +267,8 @@ impl KnowledgeStore {
         if fts_query.is_empty() || kb_ids.is_empty() {
             return Ok(vec![]);
         }
+
+        let conn = self.lock_conn()?;
 
         let placeholders: Vec<String> = kb_ids.iter().enumerate()
             .map(|(i, _)| format!("?{}", i + 3))

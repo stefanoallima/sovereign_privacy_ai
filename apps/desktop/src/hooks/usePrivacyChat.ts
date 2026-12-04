@@ -25,8 +25,37 @@ import {
   makeBackendRoutingDecision,
   type BackendDecision,
 } from "@/services/backend-routing-service";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
+
+type LocalStreamEvent =
+  | { event: "token"; data: { text: string } }
+  | {
+      event: "done";
+      data: {
+        fullText: string;
+        tokensGenerated: number;
+        speedTps: number;
+        cancelled: boolean;
+      };
+    }
+  | { event: "error"; data: { message: string } };
+
+/** Strip complete or currently-streaming <think> blocks from local model output. */
+function stripStreamingThinkTags(raw: string): string {
+  return raw
+    .replace(/<think>[\s\S]*?<\/think>/g, "")
+    .replace(/<think>[\s\S]*$/g, "")
+    .replace(/^<\/think>/, "")
+    .trimStart();
+}
 import type { Persona, FileAttachment, NormattivaExtension, RateLimitInfo } from "@/types";
+import { perfMark, perfMeasure, perfSpan } from "@/utils/perf";
+import {
+  computeSafeStreamingDisplay,
+  createThrottledUpdater,
+  rehydrateFull,
+  type ThrottledUpdater,
+} from "@/utils/stream-rehydration";
 
 /**
  * Pick the right cloud client for a persona + model. Defaults to Nebius
@@ -78,7 +107,8 @@ const GLINER_MAX_CHARS = 6000;
 
 async function applyGlinerPiiRedaction(
   text: string,
-  onEntitiesDetected?: (entities: DetectedEntity[]) => void
+  onEntitiesDetected?: (entities: DetectedEntity[]) => void,
+  useCache = true
 ): Promise<{
   sanitized: string;
   mappings: Map<string, string>;
@@ -93,6 +123,7 @@ async function applyGlinerPiiRedaction(
       text,
       confidenceThreshold: null,
       enabledLabels: null,
+      useCache,
     });
     if (!entities || entities.length === 0) {
       return { sanitized: text, mappings: new Map(), entityCount: 0 };
@@ -106,23 +137,33 @@ async function applyGlinerPiiRedaction(
     let sanitized = text;
     const mappings = new Map<string, string>();
 
-    // Resolve each detected value to its STABLE, profile-wide replacement via
-    // get-or-create. The same value maps to the same token across every
-    // conversation and document, and distinct values get distinct tokens (so no
-    // same-label collisions). This also persists the term (deduped), so the
-    // fast term-matching pass redacts that value everywhere from now on.
-    const { useUserContextStore } = await import("@/stores/userContext");
-    const ensureRedactTerm = useUserContextStore.getState().ensureRedactTerm;
-
+    const validEntities: Array<{ entity: DetectedEntity; original: string }> = [];
     for (const entity of sorted) {
       const original = sanitized.substring(entity.start, entity.end);
-      // Only replace if text matches what GLiNER detected (sanity check)
       if (
         original
           .toLowerCase()
           .includes(entity.text.toLowerCase().substring(0, 3))
       ) {
-        const placeholder = ensureRedactTerm(entity.label, original);
+        validEntities.push({ entity, original });
+      }
+    }
+
+    if (validEntities.length > 0) {
+      // Resolve all detected values in ONE batch (one encrypted store persist + backup).
+      const { useUserContextStore } = await import("@/stores/userContext");
+      const tokens = useUserContextStore
+        .getState()
+        .ensureRedactTermsBatch(
+          validEntities.map(({ entity, original }) => ({
+            label: entity.label,
+            value: original,
+          }))
+        );
+
+      for (let i = 0; i < validEntities.length; i++) {
+        const { entity, original } = validEntities[i];
+        const placeholder = tokens[i];
         // Skip degenerate cases (too short / no stable token formed).
         if (!placeholder || placeholder === original) continue;
         sanitized =
@@ -141,20 +182,6 @@ async function applyGlinerPiiRedaction(
     );
     return { sanitized: text, mappings: new Map(), entityCount: 0 };
   }
-}
-
-/**
- * Rehydrate a response by replacing PII placeholders back with original values.
- */
-function rehydrateResponse(
-  text: string,
-  mappings: Map<string, string>
-): string {
-  let result = text;
-  for (const [placeholder, original] of mappings) {
-    result = result.split(placeholder).join(original);
-  }
-  return result;
 }
 
 /**
@@ -418,23 +445,28 @@ export function usePrivacyChat() {
     DetectedEntity[]
   >([]);
 
-  const {
-    currentConversationId,
-    getCurrentConversation,
-    getCurrentMessages,
-    addMessage,
-    updateConversationPersona,
-    updateConversationSummary,
-    updateStreamingContent,
-    finalizeStreaming,
-    setLoading,
-    contexts,
-    deleteMessage,
-  } = useChatStore();
+  const currentConversationId = useChatStore((s) => s.currentConversationId);
+  const getCurrentConversation = useChatStore((s) => s.getCurrentConversation);
+  const getCurrentMessages = useChatStore((s) => s.getCurrentMessages);
+  const addMessage = useChatStore((s) => s.addMessage);
+  const updateConversationPersona = useChatStore(
+    (s) => s.updateConversationPersona
+  );
+  const updateConversationSummary = useChatStore(
+    (s) => s.updateConversationSummary
+  );
+  const updateStreamingContent = useChatStore((s) => s.updateStreamingContent);
+  const finalizeStreaming = useChatStore((s) => s.finalizeStreaming);
+  const setLoading = useChatStore((s) => s.setLoading);
+  const contexts = useChatStore((s) => s.contexts);
+  const deleteMessage = useChatStore((s) => s.deleteMessage);
 
-  const { settings, resolveModel, getEnabledModels, isAirplaneModeActive } =
-    useSettingsStore();
-  const { getSelectedPersona, personas } = usePersonasStore();
+  const settings = useSettingsStore((s) => s.settings);
+  const resolveModel = useSettingsStore((s) => s.resolveModel);
+  const getEnabledModels = useSettingsStore((s) => s.getEnabledModels);
+  const isAirplaneModeActive = useSettingsStore((s) => s.isAirplaneModeActive);
+  const getSelectedPersona = usePersonasStore((s) => s.getSelectedPersona);
+  const personas = usePersonasStore((s) => s.personas);
   const activeUserProfile = useUserContextStore(selectActiveProfile);
 
   /**
@@ -727,11 +759,8 @@ export function usePrivacyChat() {
     const genReserve = MAX_GEN[params.modelId] ?? 384;
     let budget = ctxSize - genReserve;
 
-    // Priority 1: System prompt (with optional summary)
-    let sysContent = params.systemMsg;
-    if (params.summary) {
-      sysContent += `\n\nContext from earlier in this conversation:\n${params.summary}`;
-    }
+    // Priority 1: Keep system prompt static across turns for KV prefix cache reuse
+    const sysContent = params.systemMsg;
     const sysTokens = estimateTokens(sysContent) + CHATML_OVERHEAD;
     budget -= sysTokens;
 
@@ -760,6 +789,16 @@ export function usePrivacyChat() {
         : `<|im_start|>${role}\n${content}<|im_end|>\n`;
     const thinkDirective = gemma ? "" : " /no_think";
 
+    // Priority 3.5: Rolling summary placed after static system prompt + docs
+    // so summary refreshes never bust the token-0 KV prefix cache.
+    let summaryBlock = "";
+    if (params.summary && budget > 80) {
+      summaryBlock = gemma
+        ? `<start_of_turn>user\n[Conversation summary so far]: ${params.summary}<end_of_turn>\n<start_of_turn>model\nUnderstood.<end_of_turn>\n`
+        : `<|im_start|>system\nConversation summary so far: ${params.summary}<|im_end|>\n`;
+      budget -= estimateTokens(summaryBlock);
+    }
+
     // Priority 4: Recent history (fill remaining, newest first)
     const historyBlocks: string[] = [];
     const reversedHistory = [...params.history].reverse();
@@ -779,10 +818,13 @@ export function usePrivacyChat() {
       budget -= msgTokens;
     }
 
-    // Assemble prompt
+    // Assemble prompt: static system prompt + reference docs + summary + recent history + user turn
     let prompt = wrapMsg(gemma ? "user" : "system", sysContent);
     if (docBlock) {
       prompt += wrapMsg("user", `[Reference document]\n${docBlock}`);
+    }
+    if (summaryBlock) {
+      prompt += summaryBlock;
     }
     prompt += historyBlocks.join("");
     prompt += wrapMsg("user", `${params.userMessage}${thinkDirective}`);
@@ -848,6 +890,7 @@ export function usePrivacyChat() {
   ) => {
     const startTime = Date.now();
     const t0 = performance.now();
+    const endPreSend = perfSpan("chat:pre-send:local");
 
     setPrivacyStatus({
       mode: "local",
@@ -857,9 +900,11 @@ export function usePrivacyChat() {
       hadFallback: false,
     });
 
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
+    const abortController = new AbortController();
+    abortControllerRef.current = abortController;
+    let throttledStream: ThrottledUpdater | null = null;
 
+    try {
       console.log(
         `[sendLocalOnly] checking availability… t=${(performance.now() - t0).toFixed(0)}ms`
       );
@@ -957,6 +1002,8 @@ export function usePrivacyChat() {
       console.log(
         `[sendLocalOnly] prompt built: ${fullPrompt.length} chars (~${estimateTokens(fullPrompt)} tokens) model=${localModelId} t=${(performance.now() - t0).toFixed(0)}ms`
       );
+      endPreSend();
+      const endLocalGen = perfSpan("chat:ttft:local");
 
       // Check if persona has cloud delegation enabled
       const useOrchestration = targetPersona?.enable_cloud_delegation === true;
@@ -1022,18 +1069,73 @@ export function usePrivacyChat() {
         }
       }
 
+      let firstTokenMarked = false;
+      let streamCancelled = false;
+
       // Direct local generation (default path, or fallback from orchestration failure)
       if (response === undefined) {
+        throttledStream = createThrottledUpdater((text: string) => {
+          if (!abortController.signal.aborted) {
+            updateStreamingContent(text);
+          }
+        });
+
         for (let attempt = 1; attempt <= 3; attempt++) {
+          if (abortController.signal.aborted) {
+            streamCancelled = true;
+            break;
+          }
+
+          let accumulated = "";
+          let receivedDone = false;
+          const onEvent = new Channel<LocalStreamEvent>();
+          onEvent.onmessage = (ev) => {
+            if (ev.event === "token") {
+              if (!firstTokenMarked) {
+                endLocalGen();
+                firstTokenMarked = true;
+              }
+              accumulated += ev.data.text;
+              throttledStream?.push(stripStreamingThinkTags(accumulated));
+            } else if (ev.event === "done") {
+              receivedDone = true;
+              streamCancelled = ev.data.cancelled;
+            }
+          };
+
           try {
-            response = await invoke<string>("ollama_generate", {
+            const streamResp = await invoke<string | null>("local_generate_stream", {
               prompt: fullPrompt,
               model: localModelId,
+              onEvent,
             });
+            if ((streamResp === null || streamResp === undefined) && !receivedDone) {
+              // Fallback for test/stubbed environments without local_generate_stream
+              response = await invoke<string>("ollama_generate", {
+                prompt: fullPrompt,
+                model: localModelId,
+              });
+            } else {
+              response = streamResp ?? "";
+            }
             break;
           } catch (err) {
             lastErr = err;
+            if (abortController.signal.aborted) {
+              streamCancelled = true;
+              break;
+            }
             const errMsg = err instanceof Error ? err.message : String(err);
+            const isMissingStreamCmd =
+              errMsg.toLowerCase().includes("unknown command") ||
+              errMsg.toLowerCase().includes("not found");
+            if (isMissingStreamCmd) {
+              response = await invoke<string>("ollama_generate", {
+                prompt: fullPrompt,
+                model: localModelId,
+              });
+              break;
+            }
             console.warn(
               `[sendLocalOnly] attempt ${attempt}/3 failed: ${errMsg}`
             );
@@ -1045,8 +1147,21 @@ export function usePrivacyChat() {
           }
         }
       }
+
+      if (abortController.signal.aborted || streamCancelled) {
+        throttledStream?.cancel();
+        if (!firstTokenMarked) endLocalGen();
+        setLoading(false);
+        return;
+      }
+
       if (response === undefined) {
+        throttledStream?.cancel();
+        if (!firstTokenMarked) endLocalGen();
         throw lastErr;
+      }
+      if (!firstTokenMarked) {
+        endLocalGen();
       }
 
       // Strip Qwen3/Gemma thinking tags from the response
@@ -1065,7 +1180,11 @@ export function usePrivacyChat() {
       );
 
       const latencyMs = Date.now() - startTime;
-      updateStreamingContent(cleaned);
+      if (throttledStream) {
+        throttledStream.flushNow(cleaned);
+      } else {
+        updateStreamingContent(cleaned);
+      }
 
       try {
         await finalizeStreaming(
@@ -1120,6 +1239,7 @@ export function usePrivacyChat() {
 
       setLoading(false);
     } catch (error) {
+      throttledStream?.cancel();
       const errMsg = error instanceof Error ? error.message : String(error);
       console.error("Airplane mode chat error:", errMsg, error);
       setLoading(false);
@@ -1139,6 +1259,10 @@ export function usePrivacyChat() {
           error instanceof Error ? error.message : "Local processing failed",
         hadFallback: false,
       });
+    } finally {
+      if (abortControllerRef.current === abortController) {
+        abortControllerRef.current = null;
+      }
     }
   };
 
@@ -1157,6 +1281,8 @@ export function usePrivacyChat() {
   ) => {
     const startTime = Date.now();
     const promptToSend = promptOverride ?? processed.prompt;
+    const endPreSend = perfSpan("chat:pre-send:privacy");
+    let throttledStream: ThrottledUpdater | null = null;
 
     try {
       // Build messages array
@@ -1171,19 +1297,16 @@ export function usePrivacyChat() {
           ?.customRedactTerms || [];
       const allMappings = new Map<string, string>(glinerMappings ?? []);
 
+      const conversationForCache = getCurrentConversation();
+      const useGlinerCache = !conversationForCache?.isIncognito;
+
       // T2 (pii-pipeline-v3): GLiNER NER pass for arbitrary cloud-bound content
       // (history, context, memories, KB, canvas). Catches novel PII that was
       // never persisted as a custom redaction term — the residual leak after v2.
-      // Reuses applyGlinerPiiRedaction so placeholders use the same
-      // [PII_<LABEL>] scheme as the current-message scrub: mappings merge
-      // cleanly and the response rehydrates via rehydrateResponse.
-      // applyGlinerPiiRedaction already try/catches (returns the input on
-      // failure) and auto-persists detected entities to customRedactTerms
-      // (dedup-guarded), so no extra fallback/persist plumbing is needed here.
       const glinerPass = async (text: string): Promise<string> => {
         if (!autoRedactAllContent || !text || text.trim().length < 3) return text;
         const { sanitized, mappings: glinerMaps } =
-          await applyGlinerPiiRedaction(text);
+          await applyGlinerPiiRedaction(text, undefined, useGlinerCache);
         for (const [k, v] of glinerMaps) {
           allMappings.set(k, v);
         }
@@ -1433,11 +1556,14 @@ export function usePrivacyChat() {
 
       // Stream from appropriate backend
       if (processed.backend === "ollama") {
+        endPreSend();
+        const endOllama = perfSpan("chat:ttft:local");
         const { invoke } = await import("@tauri-apps/api/core");
         const response = await invoke<string>("ollama_generate", {
           prompt: promptToSend,
           model: processed.model || "mistral:7b-instruct-q5_K_M",
         });
+        endOllama();
 
         const latencyMs = Date.now() - startTime;
         updateStreamingContent(response);
@@ -1451,6 +1577,12 @@ export function usePrivacyChat() {
           targetPersona?.id
         );
       } else {
+        endPreSend();
+        const ttftStart = "chat:ttft:privacy:start";
+        perfMark(ttftStart);
+        let gotFirstChunk = false;
+        throttledStream = createThrottledUpdater(updateStreamingContent);
+
         const client = pickCloudClient(targetPersona, model, settings);
         const stream = client.streamChatCompletion({
           model:
@@ -1480,13 +1612,17 @@ export function usePrivacyChat() {
             streamQuota = next.value?.quota;
             break;
           }
+          if (!gotFirstChunk) {
+            gotFirstChunk = true;
+            perfMeasure("chat:ttft:privacy", ttftStart);
+          }
           fullContent += next.value;
-          // Rehydrate streamed content using all collected mappings (GLiNER + custom redaction)
+          // Rehydrate streamed content safely (holds back trailing partial `[...` tokens)
           const displayed =
             allMappings.size > 0
-              ? rehydrateResponse(fullContent, allMappings)
+              ? computeSafeStreamingDisplay(fullContent, allMappings)
               : fullContent;
-          updateStreamingContent(displayed);
+          throttledStream.push(displayed);
         }
 
         // Capture the redacted (tokenized) response BEFORE rehydration so memory
@@ -1494,8 +1630,10 @@ export function usePrivacyChat() {
         const redactedResponse = fullContent;
         // Rehydrate final content (for display + local conversation) using all mappings.
         if (allMappings.size > 0) {
-          fullContent = rehydrateResponse(fullContent, allMappings);
+          fullContent = rehydrateFull(fullContent, allMappings);
         }
+        // Flush synchronously before finalizeStreaming so the store has the full text.
+        throttledStream.flushNow(fullContent);
 
         const latencyMs = Date.now() - startTime;
         // B2a: prefer the platform's exact token counts (from the stream usage chunk);
@@ -1570,6 +1708,7 @@ export function usePrivacyChat() {
         hadFallback: false,
       });
     } catch (error) {
+      throttledStream?.cancel();
       console.error("Privacy chat error:", error);
       setLoading(false);
       updateStreamingContent("");
@@ -1605,11 +1744,16 @@ export function usePrivacyChat() {
   ) => {
     try {
       // Step 0: Apply GLiNER PII detection to redact personal data before any cloud sends
+      const useGlinerCache = !getCurrentConversation()?.isIncognito;
       const {
         sanitized: glinerSanitized,
         mappings: glinerMappings,
         entityCount: glinerEntityCount,
-      } = await applyGlinerPiiRedaction(content, setLastDetectedEntities);
+      } = await applyGlinerPiiRedaction(
+        content,
+        setLastDetectedEntities,
+        useGlinerCache
+      );
 
       if (glinerEntityCount > 0) {
         console.log(
@@ -1624,15 +1768,17 @@ export function usePrivacyChat() {
       if (vaultEntries.length > 0) {
         // NORTH STAR: a vault value must get the SAME stable token as every other
         // path (redactForCloud, the egress backstop, sendDirect). Tokenize via the
-        // SHARED registry (ensureRedactTerm) — the exact call redactForCloud's F3
-        // vault-seed uses — NOT the vault's own [VAULT_...] placeholder, otherwise
-        // the same PII is tokenized differently in hybrid vs direct sends.
+        // SHARED registry (ensureRedactTermsBatch).
         const { useUserContextStore } = await import("@/stores/userContext");
-        const ensureRedactTerm = useUserContextStore.getState().ensureRedactTerm;
-        const vaultTerms = vaultEntries.map((e) => ({
+        const tokens = useUserContextStore
+          .getState()
+          .ensureRedactTermsBatch(
+            vaultEntries.map((e) => ({ label: e.category, value: e.text }))
+          );
+        const vaultTerms = vaultEntries.map((e, i) => ({
           label: e.category,
           value: e.text,
-          replacement: ensureRedactTerm(e.category, e.text),
+          replacement: tokens[i],
         }));
         const { sanitized: vaultSanitized, mappings: vaultMappings } =
           await applyCustomRedaction(textAfterGliner, vaultTerms);
@@ -2021,6 +2167,8 @@ export function usePrivacyChat() {
     });
 
     const startTime = Date.now();
+    const endPreSend = perfSpan("chat:pre-send:direct");
+    let throttledStream: ThrottledUpdater | null = null;
 
     // Apply custom redaction terms even in direct mode
     const customTerms = activeUserProfile?.customRedactTerms || [];
@@ -2166,6 +2314,12 @@ export function usePrivacyChat() {
       for (const [k, v] of directMsgMappings) directMappings.set(k, v);
       messages.push({ role: "user", content: redactedMessage });
 
+      endPreSend();
+      const ttftStart = "chat:ttft:direct:start";
+      perfMark(ttftStart);
+      let gotFirstChunk = false;
+      throttledStream = createThrottledUpdater(updateStreamingContent);
+
       const client = pickCloudClient(targetPersona, model, settings);
       const stream = client.streamChatCompletion({
         model: model?.apiModelId || "Qwen/Qwen3-32B-fast",
@@ -2189,12 +2343,16 @@ export function usePrivacyChat() {
           streamQuota = next.value?.quota;
           break;
         }
+        if (!gotFirstChunk) {
+          gotFirstChunk = true;
+          perfMeasure("chat:ttft:direct", ttftStart);
+        }
         fullContent += next.value;
         const displayed =
           directMappings.size > 0
-            ? rehydrateResponse(fullContent, directMappings)
+            ? computeSafeStreamingDisplay(fullContent, directMappings)
             : fullContent;
-        updateStreamingContent(displayed);
+        throttledStream.push(displayed);
       }
 
       // Capture the redacted (tokenized) response BEFORE rehydration so memory
@@ -2202,8 +2360,9 @@ export function usePrivacyChat() {
       const redactedResponse = fullContent;
       // Rehydrate final content
       if (directMappings.size > 0) {
-        fullContent = rehydrateResponse(fullContent, directMappings);
+        fullContent = rehydrateFull(fullContent, directMappings);
       }
+      throttledStream.flushNow(fullContent);
 
       const latencyMs = Date.now() - startTime;
       // B2a: prefer the platform's exact token counts (from the stream usage chunk);
@@ -2274,6 +2433,7 @@ export function usePrivacyChat() {
         hadFallback: false,
       });
     } catch (error) {
+      throttledStream?.cancel();
       console.error("Chat error:", error);
       setLoading(false);
       updateStreamingContent("");
@@ -2338,6 +2498,7 @@ export function usePrivacyChat() {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
+    invoke("cancel_local_generation").catch(() => {});
     setLoading(false);
     updateStreamingContent("");
     setPrivacyStatus({

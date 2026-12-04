@@ -8,7 +8,7 @@ import { vi } from "vitest";
 // anything else (preserving "unknown command" semantics).
 
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: async (cmd: string, args?: { text?: string; terms?: Array<{ label: string; value: string; replacement: string }>; plaintext?: string; ciphertext?: number[] }) => {
+  invoke: async (cmd: string, args?: { text?: string; messages?: string[]; terms?: Array<{ label: string; value: string; replacement: string }>; plaintext?: string; ciphertext?: number[] }) => {
     if (cmd === "detect_pii_with_gliner") {
       // Deterministic stand-in for the ONNX GLiNER model: detect a sentinel name
       // so tests can exercise GLiNER-driven redaction (incl. long-document
@@ -40,6 +40,28 @@ vi.mock("@tauri-apps/api/core", () => ({
         text: out,
         mappings,
         redaction_count: Object.keys(mappings).length,
+      };
+    }
+    if (cmd === "redact_messages_command") {
+      const messages: string[] = args?.messages ?? [];
+      const terms: Array<{ label: string; value: string; replacement: string }> = args?.terms ?? [];
+      const mappings: Record<string, string> = {};
+      let redaction_count = 0;
+      const outMessages = messages.map((msg) => {
+        let out = msg;
+        for (const t of terms) {
+          if (out.includes(t.value)) {
+            out = out.split(t.value).join(t.replacement);
+            mappings[t.replacement] = t.value;
+            redaction_count += 1;
+          }
+        }
+        return out;
+      });
+      return {
+        messages: outMessages,
+        mappings,
+        redaction_count,
       };
     }
     if (cmd === "encrypt_string") {

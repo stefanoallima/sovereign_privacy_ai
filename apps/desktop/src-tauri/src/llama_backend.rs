@@ -1,25 +1,27 @@
-use crate::inference::{InferenceError, LocalInference, ModelStatus};
 use crate::gpu_detect;
+use crate::inference::{InferenceError, LocalInference, ModelStatus, StreamResult};
 use async_trait::async_trait;
 use directories::ProjectDirs;
 use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams};
+use llama_cpp_2::context::LlamaContext;
+use llama_cpp_2::llama_backend::LlamaBackend as LlamaBackendInit;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaModel, Special};
 use llama_cpp_2::sampling::LlamaSampler;
-use llama_cpp_2::llama_backend::LlamaBackend as LlamaBackendInit;
+use llama_cpp_2::token::LlamaToken;
 use log::info;
-use std::sync::OnceLock;
-
-// Global backend singleton — llama.cpp only allows one init per process
-static LLAMA_BACKEND: OnceLock<LlamaBackendInit> = OnceLock::new();
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{oneshot, Mutex};
+
+// Global backend singleton — llama.cpp only allows one init per process
+static LLAMA_BACKEND: OnceLock<LlamaBackendInit> = OnceLock::new();
 
 // ---------------------------------------------------------------------------
 // Model registry — all available local GGUF models
@@ -330,9 +332,68 @@ fn max_gen_tokens(ctx_size: u32) -> usize {
     }
 }
 
-/// Max CPU threads for inference. More threads can hurt due to memory-bandwidth
-/// contention on most consumer CPUs.
-const MAX_THREADS: u32 = 4;
+/// Default initial context window to avoid allocating 32K+ KV cache upfront when prompts are short.
+const DEFAULT_INITIAL_CTX: u32 = 8192;
+
+/// Compute initial context size for KV cache allocation, respecting optional `AILOCALMIND_MAX_CTX`.
+fn initial_ctx_size(model_max_ctx: u32, env_override: Option<u32>) -> u32 {
+    match env_override {
+        Some(v) if v >= 512 => v.min(model_max_ctx),
+        _ => model_max_ctx.min(DEFAULT_INITIAL_CTX),
+    }
+}
+
+/// Split CPU thread counts between memory-bandwidth-bound decode and compute-bound prefill.
+fn compute_thread_counts(n_cpus: u32) -> (i32, i32) {
+    let cpus = n_cpus.max(1);
+    let decode = (cpus / 2).clamp(2, 6).min(cpus) as i32;
+    let batch = cpus.clamp(1, 12) as i32;
+    (decode, batch.max(decode))
+}
+
+/// Length of the longest matching prefix between two token slices.
+fn longest_common_prefix<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// Drain complete valid UTF-8 text from `buf`, leaving any incomplete trailing multi-byte sequence
+/// in `buf` so multi-byte characters split across LLM tokens aren't corrupted into U+FFFD.
+fn extract_valid_utf8_prefix(buf: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    loop {
+        if buf.is_empty() {
+            break;
+        }
+        match std::str::from_utf8(buf) {
+            Ok(s) => {
+                out.push_str(s);
+                buf.clear();
+                break;
+            }
+            Err(e) => {
+                let valid_up_to = e.valid_up_to();
+                if valid_up_to > 0 {
+                    let valid_str = std::str::from_utf8(&buf[..valid_up_to])
+                        .expect("validated UTF-8 prefix");
+                    out.push_str(valid_str);
+                    buf.drain(..valid_up_to);
+                }
+                match e.error_len() {
+                    None => {
+                        // Incomplete multi-byte sequence at tail; wait for remaining bytes.
+                        break;
+                    }
+                    Some(err_len) => {
+                        // Malformed UTF-8 sequence; emit replacement character and continue.
+                        out.push('\u{FFFD}');
+                        buf.drain(..err_len);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
 
 /// Batch size for prompt prefill, scaled by context size.
 /// Larger context models benefit from bigger batches during prefill.
@@ -341,32 +402,543 @@ fn batch_size(ctx_size: u32) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Backend
+// Inference Worker Actor Protocol
 // ---------------------------------------------------------------------------
 
-struct LoadedModel {
-    model: LlamaModel,
+#[derive(Clone)]
+struct ModelSpec {
     model_id: String,
-    ctx_size: u32,
+    model_path: PathBuf,
+    max_ctx_size: u32,
     gpu_layers: u32,
 }
 
-// Safety: LlamaModel and LlamaBackendInit are internally managed by llama.cpp
-// and we only access them from spawn_blocking contexts behind a mutex.
-unsafe impl Send for LoadedModel {}
-unsafe impl Sync for LoadedModel {}
+struct GenerateRequest {
+    spec: ModelSpec,
+    prompt: String,
+    json_mode: bool,
+    max_tokens_cap: Option<usize>,
+    cancel: Arc<AtomicBool>,
+    on_token: Option<Box<dyn FnMut(String) + Send>>,
+    reply: oneshot::Sender<Result<StreamResult, InferenceError>>,
+}
+
+enum WorkerCommand {
+    EnsureLoaded {
+        spec: ModelSpec,
+        reply: oneshot::Sender<Result<(), InferenceError>>,
+    },
+    Generate(GenerateRequest),
+    Unload {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+impl WorkerCommand {
+    fn model_spec(&self) -> Option<&ModelSpec> {
+        match self {
+            WorkerCommand::EnsureLoaded { spec, .. } => Some(spec),
+            WorkerCommand::Generate(req) => Some(&req.spec),
+            WorkerCommand::Unload { .. } => None,
+        }
+    }
+
+    fn fail_load(self, err: InferenceError) {
+        match self {
+            WorkerCommand::EnsureLoaded { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            WorkerCommand::Generate(req) => {
+                let _ = req.reply.send(Err(err));
+            }
+            WorkerCommand::Unload { reply } => {
+                let _ = reply.send(());
+            }
+        }
+    }
+}
+
+fn spawn_inference_worker(
+    rx: mpsc::Receiver<WorkerCommand>,
+    loaded_status: Arc<std::sync::Mutex<Option<(String, u32)>>>,
+    speed_tps: Arc<AtomicU32>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("llama-worker".into())
+        .spawn(move || {
+            let mut pending_cmd: Option<WorkerCommand> = None;
+
+            'outer: loop {
+                let cmd = match pending_cmd.take() {
+                    Some(c) => c,
+                    None => match rx.recv() {
+                        Ok(c) => c,
+                        Err(_) => break 'outer,
+                    },
+                };
+
+                let cmd = match cmd {
+                    WorkerCommand::Unload { reply } => {
+                        *loaded_status.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        let _ = reply.send(());
+                        continue 'outer;
+                    }
+                    WorkerCommand::Generate(req) if req.cancel.load(Ordering::Relaxed) => {
+                        let _ = req.reply.send(Ok(StreamResult {
+                            full_text: String::new(),
+                            tokens_generated: 0,
+                            speed_tps: 0.0,
+                            cancelled: true,
+                        }));
+                        continue 'outer;
+                    }
+                    other => other,
+                };
+
+                let spec = match cmd.model_spec() {
+                    Some(s) => s.clone(),
+                    None => continue 'outer,
+                };
+                pending_cmd = Some(cmd);
+
+                let backend = LLAMA_BACKEND.get_or_init(|| {
+                    eprintln!("[llama] initializing llama backend (one-time)");
+                    LlamaBackendInit::init().expect("Failed to init llama backend")
+                });
+
+                eprintln!(
+                    "[llama] loading model {} from {} (gpu_layers={})",
+                    spec.model_id,
+                    spec.model_path.display(),
+                    spec.gpu_layers
+                );
+                let model_params = LlamaModelParams::default().with_n_gpu_layers(spec.gpu_layers);
+                let model = match LlamaModel::load_from_file(backend, &spec.model_path, &model_params) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        if let Some(failed) = pending_cmd.take() {
+                            failed.fail_load(InferenceError::ModelLoadFailed(format!(
+                                "Failed to load model: {}",
+                                e
+                            )));
+                        }
+                        continue 'outer;
+                    }
+                };
+
+                eprintln!("[llama] model {} loaded successfully", spec.model_id);
+                *loaded_status.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((spec.model_id.clone(), spec.gpu_layers));
+
+                let env_ctx_override = std::env::var("AILOCALMIND_MAX_CTX")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok());
+                let mut active_ctx = initial_ctx_size(spec.max_ctx_size, env_ctx_override);
+
+                // Middle loop: keeps `model` loaded across dynamic context reallocations
+                'ctx_loop: loop {
+                    let n_cpus = std::thread::available_parallelism()
+                        .map(|p| p.get() as u32)
+                        .unwrap_or(4);
+                    let (n_threads, n_threads_batch) = compute_thread_counts(n_cpus);
+
+                    let ctx_params = LlamaContextParams::default()
+                        .with_n_ctx(Some(NonZeroU32::new(active_ctx).unwrap()))
+                        .with_n_batch(batch_size(active_ctx))
+                        .with_n_threads(n_threads)
+                        .with_n_threads_batch(n_threads_batch)
+                        .with_type_k(KvCacheType::Q8_0)
+                        .with_type_v(KvCacheType::Q8_0);
+
+                    let mut ctx = match model.new_context(backend, ctx_params) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            if let Some(failed) = pending_cmd.take() {
+                                failed.fail_load(InferenceError::InferenceFailed(format!(
+                                    "Failed to create context: {}",
+                                    e
+                                )));
+                            }
+                            break 'ctx_loop;
+                        }
+                    };
+                    let mut cached_tokens: Vec<LlamaToken> = Vec::new();
+
+                    // Inner loop: reuses `model`, `ctx`, and KV cache across consecutive turns
+                    'req_loop: loop {
+                        let cmd = match pending_cmd.take() {
+                            Some(c) => c,
+                            None => match rx.recv() {
+                                Ok(c) => c,
+                                Err(_) => break 'outer,
+                            },
+                        };
+
+                        match cmd {
+                            WorkerCommand::Unload { reply } => {
+                                drop(ctx);
+                                *loaded_status.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                let _ = reply.send(());
+                                break 'ctx_loop;
+                            }
+                            WorkerCommand::EnsureLoaded {
+                                spec: req_spec,
+                                reply,
+                            } => {
+                                if req_spec.model_id == spec.model_id
+                                    && req_spec.gpu_layers == spec.gpu_layers
+                                {
+                                    let _ = reply.send(Ok(()));
+                                    continue 'req_loop;
+                                }
+                                pending_cmd = Some(WorkerCommand::EnsureLoaded {
+                                    spec: req_spec,
+                                    reply,
+                                });
+                                break 'ctx_loop;
+                            }
+                            WorkerCommand::Generate(req) => {
+                                if req.spec.model_id != spec.model_id
+                                    || req.spec.gpu_layers != spec.gpu_layers
+                                {
+                                    pending_cmd = Some(WorkerCommand::Generate(req));
+                                    break 'ctx_loop;
+                                }
+
+                                if req.cancel.load(Ordering::Relaxed) {
+                                    let _ = req.reply.send(Ok(StreamResult {
+                                        full_text: String::new(),
+                                        tokens_generated: 0,
+                                        speed_tps: 0.0,
+                                        cancelled: true,
+                                    }));
+                                    continue 'req_loop;
+                                }
+
+                                let raw_tokens = match model.str_to_token(&req.prompt, AddBos::Always) {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        let _ = req.reply.send(Err(
+                                            InferenceError::InferenceFailed(format!(
+                                                "Tokenization failed: {}",
+                                                e
+                                            )),
+                                        ));
+                                        continue 'req_loop;
+                                    }
+                                };
+
+                                let needed_ctx = raw_tokens.len().saturating_add(256);
+                                if needed_ctx > active_ctx as usize && active_ctx < spec.max_ctx_size {
+                                    let grown = (needed_ctx as u32)
+                                        .next_power_of_two()
+                                        .min(spec.max_ctx_size)
+                                        .max(active_ctx);
+                                    if grown > active_ctx {
+                                        eprintln!(
+                                            "[llama] growing active_ctx {} -> {} for {}-token prompt",
+                                            active_ctx,
+                                            grown,
+                                            raw_tokens.len()
+                                        );
+                                        active_ctx = grown;
+                                        pending_cmd = Some(WorkerCommand::Generate(req));
+                                        continue 'ctx_loop;
+                                    }
+                                }
+
+                                let res = execute_generation(
+                                    &model,
+                                    &mut ctx,
+                                    &mut cached_tokens,
+                                    raw_tokens,
+                                    active_ctx,
+                                    req.json_mode,
+                                    req.max_tokens_cap,
+                                    &req.cancel,
+                                    req.on_token,
+                                    &speed_tps,
+                                );
+                                let _ = req.reply.send(res);
+                            }
+                        }
+                    }
+                }
+
+                *loaded_status.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_generation(
+    model: &LlamaModel,
+    ctx: &mut LlamaContext<'_>,
+    cached_tokens: &mut Vec<LlamaToken>,
+    raw_tokens: Vec<LlamaToken>,
+    ctx_size: u32,
+    json_mode: bool,
+    max_tokens_cap: Option<usize>,
+    cancel: &AtomicBool,
+    mut on_token: Option<Box<dyn FnMut(String) + Send>>,
+    speed_tps: &AtomicU32,
+) -> Result<StreamResult, InferenceError> {
+    let start = Instant::now();
+    let max_prompt = (ctx_size as usize).saturating_sub(64);
+    let tokens_list = if raw_tokens.len() > max_prompt {
+        eprintln!(
+            "[llama] prompt too long, truncating {} -> {}",
+            raw_tokens.len(),
+            max_prompt
+        );
+        raw_tokens[raw_tokens.len() - max_prompt..].to_vec()
+    } else {
+        raw_tokens
+    };
+    let token_count = tokens_list.len();
+    if tokens_list.is_empty() {
+        return Err(InferenceError::InferenceFailed(
+            "Empty prompt after tokenization".to_string(),
+        ));
+    }
+
+    // Keep at least 1 token to prefill with logits = true.
+    let mut common_len = longest_common_prefix(cached_tokens, &tokens_list)
+        .min(tokens_list.len().saturating_sub(1));
+
+    if common_len == 0 {
+        ctx.clear_kv_cache();
+        cached_tokens.clear();
+    } else if common_len < cached_tokens.len() {
+        match ctx.clear_kv_cache_seq(Some(0), Some(common_len as u32), None) {
+            Ok(true) => {
+                cached_tokens.truncate(common_len);
+            }
+            Ok(false) | Err(_) => {
+                ctx.clear_kv_cache();
+                cached_tokens.clear();
+                common_len = 0;
+            }
+        }
+    }
+
+    eprintln!(
+        "[llama] kv cache reuse: {}/{} prompt tokens cached ({} to prefill, ctx_size={})",
+        common_len,
+        token_count,
+        token_count - common_len,
+        ctx_size
+    );
+
+    let prefill_start = Instant::now();
+    let n_batch = batch_size(ctx_size) as usize;
+    let mut batch = LlamaBatch::new(n_batch, 1);
+
+    for (i, chunk) in tokens_list[common_len..].chunks(n_batch).enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            ctx.clear_kv_cache();
+            cached_tokens.clear();
+            return Ok(StreamResult {
+                full_text: String::new(),
+                tokens_generated: 0,
+                speed_tps: 0.0,
+                cancelled: true,
+            });
+        }
+        batch.clear();
+        let offset = common_len + i * n_batch;
+        for (j, &token) in chunk.iter().enumerate() {
+            let pos = (offset + j) as i32;
+            let is_last = offset + j == token_count - 1;
+            batch.add(token, pos, &[0], is_last).map_err(|e| {
+                InferenceError::InferenceFailed(format!("Batch add failed: {}", e))
+            })?;
+        }
+        if let Err(e) = ctx.decode(&mut batch) {
+            ctx.clear_kv_cache();
+            cached_tokens.clear();
+            return Err(InferenceError::InferenceFailed(format!(
+                "Prompt decode failed: {}",
+                e
+            )));
+        }
+        cached_tokens.extend_from_slice(chunk);
+    }
+
+    let prefill_ms = prefill_start.elapsed().as_millis();
+    let prefilled_tokens = token_count - common_len;
+    eprintln!(
+        "[llama] prefill: {} new tokens in {}ms ({:.0} tok/s)",
+        prefilled_tokens,
+        prefill_ms,
+        if prefill_ms > 0 {
+            prefilled_tokens as f64 / (prefill_ms as f64 / 1000.0)
+        } else {
+            0.0
+        }
+    );
+
+    let mut sampler = if json_mode {
+        LlamaSampler::chain_simple([LlamaSampler::temp(0.1), LlamaSampler::dist(42)])
+    } else {
+        LlamaSampler::chain_simple([
+            LlamaSampler::temp(0.7),
+            LlamaSampler::top_p(0.9, 1),
+            LlamaSampler::dist(1234),
+        ])
+    };
+
+    let mut output_bytes: Vec<u8> = Vec::new();
+    let mut pending_stream_bytes: Vec<u8> = Vec::new();
+    let mut tokens_since_flush: usize = 0;
+    let mut last_flush = Instant::now();
+    let mut n_cur = token_count as i32;
+    let eos_token = model.token_eos();
+    let default_max = max_gen_tokens(ctx_size);
+    let capped = match max_tokens_cap {
+        Some(cap) => default_max.min(cap),
+        None => default_max,
+    };
+    let max_gen = (ctx_size as usize).saturating_sub(token_count).min(capped);
+    eprintln!("[llama] generating up to {} tokens…", max_gen);
+
+    let rep_window: usize = 40;
+    let mut rep_count: usize = 0;
+    let mut cancelled = false;
+    let gen_start = Instant::now();
+
+    for token_idx in 0..max_gen {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            eprintln!("[llama] generation cancelled at token {}", token_idx);
+            break;
+        }
+
+        let token = sampler.sample(ctx, -1);
+        sampler.accept(token);
+
+        if token == eos_token || model.is_eog_token(token) {
+            eprintln!("[llama] stop token at position {}", token_idx);
+            break;
+        }
+
+        let bytes = model.token_to_bytes(token, Special::Tokenize).map_err(|e| {
+            InferenceError::InferenceFailed(format!("Token to bytes failed: {}", e))
+        })?;
+
+        output_bytes.extend_from_slice(&bytes);
+        if on_token.is_some() {
+            pending_stream_bytes.extend_from_slice(&bytes);
+            tokens_since_flush += 1;
+            if tokens_since_flush >= 3 || last_flush.elapsed() >= Duration::from_millis(30) {
+                let chunk = extract_valid_utf8_prefix(&mut pending_stream_bytes);
+                if !chunk.is_empty() {
+                    if let Some(cb) = on_token.as_deref_mut() {
+                        cb(chunk);
+                    }
+                }
+                tokens_since_flush = 0;
+                last_flush = Instant::now();
+            }
+        }
+
+        // Repetition detection
+        if output_bytes.len() >= rep_window * 2 {
+            let len = output_bytes.len();
+            let last = &output_bytes[len - rep_window..];
+            let prev = &output_bytes[len - rep_window * 2..len - rep_window];
+            if last == prev {
+                rep_count += 1;
+                if rep_count >= 3 {
+                    eprintln!(
+                        "[llama] repetition detected at token {}, stopping",
+                        token_idx
+                    );
+                    output_bytes.truncate(len - rep_window * 2);
+                    break;
+                }
+            } else {
+                rep_count = 0;
+            }
+        }
+
+        batch.clear();
+        batch.add(token, n_cur, &[0], true).map_err(|e| {
+            InferenceError::InferenceFailed(format!("Batch add failed: {}", e))
+        })?;
+
+        if let Err(e) = ctx.decode(&mut batch) {
+            ctx.clear_kv_cache();
+            cached_tokens.clear();
+            return Err(InferenceError::InferenceFailed(format!(
+                "Decode failed: {}",
+                e
+            )));
+        }
+
+        cached_tokens.push(token);
+        n_cur += 1;
+    }
+
+    if !cancelled {
+        if let Some(mut cb) = on_token {
+            if !pending_stream_bytes.is_empty() {
+                let tail = String::from_utf8_lossy(&pending_stream_bytes).into_owned();
+                if !tail.is_empty() {
+                    cb(tail);
+                }
+            }
+        }
+    }
+
+    let gen_ms = gen_start.elapsed().as_millis();
+    let n_gen = (n_cur as usize).saturating_sub(token_count);
+    let total_ms = start.elapsed().as_millis();
+    let tps = if gen_ms > 0 {
+        n_gen as f64 / (gen_ms as f64 / 1000.0)
+    } else {
+        0.0
+    };
+    eprintln!(
+        "[llama] generation: {} tokens in {}ms ({:.1} tok/s), total: {}ms, cancelled={}",
+        n_gen, gen_ms, tps, total_ms, cancelled
+    );
+
+    let tps_f32 = tps as f32;
+    speed_tps.store(tps_f32.to_bits(), Ordering::Relaxed);
+
+    let output = String::from_utf8_lossy(&output_bytes).into_owned();
+    let full_text = if json_mode {
+        extract_json_object(&output).unwrap_or_else(|| output.trim().to_string())
+    } else {
+        output.trim().to_string()
+    };
+
+    Ok(StreamResult {
+        full_text,
+        tokens_generated: n_gen,
+        speed_tps: tps_f32,
+        cancelled,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Backend
+// ---------------------------------------------------------------------------
 
 pub struct LlamaCppBackend {
     models_dir: PathBuf,
-    loaded_model: Arc<Mutex<Option<LoadedModel>>>,
+    worker_tx: std::sync::Mutex<mpsc::Sender<WorkerCommand>>,
+    loaded_status: Arc<std::sync::Mutex<Option<(String, u32)>>>,
     download_progress: Arc<AtomicU8>,
-    is_loading: Arc<AtomicBool>,
     /// Which model ID should be loaded / is active
     active_model_id: Arc<Mutex<String>>,
     /// Whether GPU acceleration is enabled (user toggle)
     gpu_enabled: Arc<AtomicBool>,
     /// Last generation speed in tokens/second
-    last_gen_speed_tps: Arc<std::sync::atomic::AtomicU32>,
+    last_gen_speed_tps: Arc<AtomicU32>,
+    /// Cancellation flag for the active generation request
+    active_cancel: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 impl LlamaCppBackend {
@@ -381,11 +953,14 @@ impl LlamaCppBackend {
             InferenceError::ModelLoadFailed(format!("Failed to create models directory: {}", e))
         })?;
 
-        info!("LlamaCppBackend initialized, models_dir={}", models_dir.display());
+        info!(
+            "LlamaCppBackend initialized, models_dir={}",
+            models_dir.display()
+        );
 
-        // Determine initial active model: pick the first downloaded model, or default to qwen3-1.7b
         let registry = local_model_registry();
-        let initial_model = registry.iter()
+        let initial_model = registry
+            .iter()
             .find(|m| {
                 let p = models_dir.join(&m.filename);
                 p.exists() && p.metadata().map(|md| md.len() > 1_000_000).unwrap_or(false)
@@ -393,14 +968,20 @@ impl LlamaCppBackend {
             .map(|m| m.id.clone())
             .unwrap_or_else(|| "qwen3-1.7b".into());
 
+        let (tx, rx) = mpsc::channel();
+        let loaded_status = Arc::new(std::sync::Mutex::new(None));
+        let last_gen_speed_tps = Arc::new(AtomicU32::new(0));
+        spawn_inference_worker(rx, loaded_status.clone(), last_gen_speed_tps.clone());
+
         Ok(LlamaCppBackend {
             models_dir,
-            loaded_model: Arc::new(Mutex::new(None)),
+            worker_tx: std::sync::Mutex::new(tx),
+            loaded_status,
             download_progress: Arc::new(AtomicU8::new(0)),
-            is_loading: Arc::new(AtomicBool::new(false)),
             active_model_id: Arc::new(Mutex::new(initial_model)),
             gpu_enabled: Arc::new(AtomicBool::new(true)),
-            last_gen_speed_tps: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            last_gen_speed_tps,
+            active_cancel: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -416,20 +997,24 @@ impl LlamaCppBackend {
     /// List all models with their download status populated.
     /// Merges hardcoded registry with user-added custom models.
     pub fn list_models(&self) -> Vec<LocalModelInfo> {
-        let mut models: Vec<LocalModelInfo> = local_model_registry().into_iter().map(|mut m| {
-            let path = self.model_path(&m.filename);
-            m.is_downloaded = path.exists() && path.metadata().map(|md| md.len() > 1_000_000).unwrap_or(false);
-            if m.is_downloaded {
-                m.local_path = Some(path.to_string_lossy().into_owned());
-            }
-            m
-        }).collect();
+        let mut models: Vec<LocalModelInfo> = local_model_registry()
+            .into_iter()
+            .map(|mut m| {
+                let path = self.model_path(&m.filename);
+                m.is_downloaded =
+                    path.exists() && path.metadata().map(|md| md.len() > 1_000_000).unwrap_or(false);
+                if m.is_downloaded {
+                    m.local_path = Some(path.to_string_lossy().into_owned());
+                }
+                m
+            })
+            .collect();
 
-        // Append custom models
         if let Ok(custom) = CustomModelStore::load(&self.models_dir) {
             for mut m in custom {
                 let path = self.model_path(&m.filename);
-                m.is_downloaded = path.exists() && path.metadata().map(|md| md.len() > 1_000_000).unwrap_or(false);
+                m.is_downloaded =
+                    path.exists() && path.metadata().map(|md| md.len() > 1_000_000).unwrap_or(false);
                 if m.is_downloaded {
                     m.local_path = Some(path.to_string_lossy().into_owned());
                 }
@@ -454,10 +1039,13 @@ impl LlamaCppBackend {
         self.active_model_id.lock().await.clone()
     }
 
-    /// Set the active model. The actual load/unload happens lazily in load_model_if_needed().
+    /// Set the active model. The actual load/unload happens on the worker thread.
     pub async fn set_active_model(&self, model_id: &str) -> Result<(), InferenceError> {
         if !self.list_models().iter().any(|m| m.id == model_id) {
-            return Err(InferenceError::ModelNotFound(format!("Unknown model: {}", model_id)));
+            return Err(InferenceError::ModelNotFound(format!(
+                "Unknown model: {}",
+                model_id
+            )));
         }
         let mut active = self.active_model_id.lock().await;
         if *active != model_id {
@@ -470,7 +1058,9 @@ impl LlamaCppBackend {
     /// Download a specific model by ID.
     pub async fn download_model_by_id(&self, model_id: &str) -> Result<(), InferenceError> {
         let all_models = self.list_models();
-        let info = all_models.iter().find(|m| m.id == model_id)
+        let info = all_models
+            .iter()
+            .find(|m| m.id == model_id)
             .ok_or_else(|| InferenceError::ModelNotFound(format!("Unknown model: {}", model_id)))?;
 
         let path = self.model_path(&info.filename);
@@ -500,7 +1090,9 @@ impl LlamaCppBackend {
 
             if !response.status().is_success() {
                 return Err(InferenceError::DownloadFailed(format!(
-                    "HTTP {} from {}", response.status(), url
+                    "HTTP {} from {}",
+                    response.status(),
+                    url
                 )));
             }
 
@@ -518,14 +1110,15 @@ impl LlamaCppBackend {
 
             loop {
                 use std::io::Read;
-                let n = reader.read(&mut buf).map_err(|e| {
-                    InferenceError::DownloadFailed(format!("Read error: {}", e))
-                })?;
-                if n == 0 { break; }
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| InferenceError::DownloadFailed(format!("Read error: {}", e)))?;
+                if n == 0 {
+                    break;
+                }
                 use std::io::Write;
-                file.write_all(&buf[..n]).map_err(|e| {
-                    InferenceError::DownloadFailed(format!("Write error: {}", e))
-                })?;
+                file.write_all(&buf[..n])
+                    .map_err(|e| InferenceError::DownloadFailed(format!("Write error: {}", e)))?;
                 hasher.update(&buf[..n]);
                 downloaded += n as u64;
                 let pct = ((downloaded as f64 / total_size as f64) * 100.0).min(99.0) as u8;
@@ -552,14 +1145,15 @@ impl LlamaCppBackend {
     /// Delete a downloaded model.
     pub fn delete_model(&self, model_id: &str) -> Result<(), InferenceError> {
         let all_models = self.list_models();
-        let info = all_models.iter().find(|m| m.id == model_id)
+        let info = all_models
+            .iter()
+            .find(|m| m.id == model_id)
             .ok_or_else(|| InferenceError::ModelNotFound(format!("Unknown model: {}", model_id)))?;
 
         let path = self.model_path(&info.filename);
         if path.exists() {
-            std::fs::remove_file(&path).map_err(|e| {
-                InferenceError::DownloadFailed(format!("Failed to delete model: {}", e))
-            })?;
+            std::fs::remove_file(&path)
+                .map_err(|e| InferenceError::DownloadFailed(format!("Failed to delete model: {}", e)))?;
             eprintln!("[llama] deleted model {}", model_id);
         }
         Ok(())
@@ -574,15 +1168,21 @@ impl LlamaCppBackend {
         self.gpu_enabled.load(Ordering::Relaxed)
     }
 
-    /// Toggle GPU acceleration. Unloads the current model so it reloads
+    /// Toggle GPU acceleration. Unloads the current model on the worker thread so it reloads
     /// with the new GPU layer count on next inference.
     pub async fn set_gpu_enabled(&self, enabled: bool) {
         let prev = self.gpu_enabled.swap(enabled, Ordering::Relaxed);
         if prev != enabled {
             eprintln!("[llama] GPU enabled: {} → {}", prev, enabled);
-            // Force model reload with new GPU settings
-            let mut guard = self.loaded_model.lock().await;
-            *guard = None;
+            let (tx, rx) = oneshot::channel();
+            let sent = self
+                .worker_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(WorkerCommand::Unload { reply: tx });
+            if sent.is_ok() {
+                let _ = rx.await;
+            }
         }
     }
 
@@ -592,355 +1192,159 @@ impl LlamaCppBackend {
     }
 
     fn get_active_model_info_sync(active_id: &str, models_dir: &Path) -> Option<LocalModelInfo> {
-        // Check hardcoded registry first
         if let Some(m) = local_model_registry().into_iter().find(|m| m.id == active_id) {
             return Some(m);
         }
-        // Check custom models
         CustomModelStore::load(models_dir)
             .ok()
             .and_then(|custom| custom.into_iter().find(|m| m.id == active_id))
     }
 
-    async fn load_model_if_needed(&self) -> Result<(), InferenceError> {
+    async fn resolve_active_spec(&self) -> Result<ModelSpec, InferenceError> {
         let active_id = self.active_model_id.lock().await.clone();
-
-        // Quick check: if correct model is already loaded, return immediately
-        {
-            let guard = self.loaded_model.lock().await;
-            if let Some(loaded) = guard.as_ref() {
-                if loaded.model_id == active_id {
-                    return Ok(());
-                }
-                eprintln!("[llama] loaded model is {}, but active is {} — will reload", loaded.model_id, active_id);
-            }
-        }
-        eprintln!("[llama] loading model {}…", active_id);
-
-        // If another task is already loading, wait for it to finish
-        if self.is_loading.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            info!("Model is being loaded by another task — waiting…");
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                if !self.is_loading.load(Ordering::SeqCst) {
-                    let guard = self.loaded_model.lock().await;
-                    if guard.as_ref().map(|l| l.model_id == active_id).unwrap_or(false) {
-                        return Ok(());
-                    }
-                    break;
-                }
-            }
-            if self.is_loading.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-                return Err(InferenceError::ModelLoadFailed("Model is still loading".to_string()));
-            }
-        }
-
-        let result = self.do_load_model(&active_id).await;
-        self.is_loading.store(false, Ordering::SeqCst);
-
-        // On failure, revert active_model_id to whatever is still loaded
-        if result.is_err() {
-            let guard = self.loaded_model.lock().await;
-            if let Some(loaded) = guard.as_ref() {
-                let mut active = self.active_model_id.lock().await;
-                eprintln!("[llama] model load failed, reverting active model to {}", loaded.model_id);
-                *active = loaded.model_id.clone();
-            }
-        }
-
-        result
-    }
-
-    async fn do_load_model(&self, model_id: &str) -> Result<(), InferenceError> {
-        let info = Self::get_active_model_info_sync(model_id, &self.models_dir)
-            .ok_or_else(|| InferenceError::ModelNotFound(format!("Unknown model: {}", model_id)))?;
+        let info = Self::get_active_model_info_sync(&active_id, &self.models_dir).ok_or_else(|| {
+            InferenceError::ModelNotFound(format!("Unknown model: {}", active_id))
+        })?;
 
         let model_path = self.model_path(&info.filename);
         if !model_path.exists() {
             return Err(InferenceError::ModelNotFound(format!(
-                "Model file not found: {}. Download it first.", model_path.display()
+                "Model file not found: {}. Download it first.",
+                model_path.display()
             )));
         }
 
-        eprintln!("[llama] loading model {} from {}", model_id, model_path.display());
-
-        let path_clone = model_path.clone();
-        let ctx_size = info.ctx_size;
-        let model_id_owned = model_id.to_string();
-
-        // GPU auto-detection: check user toggle, env override, or auto-detect
         let gpu_user_enabled = self.gpu_enabled.load(Ordering::Relaxed);
         let model_size_for_gpu = info.size_bytes;
-        let n_gpu_layers = if !gpu_user_enabled {
-            eprintln!("[llama] GPU disabled by user toggle — using CPU only");
+        let gpu_layers = if !gpu_user_enabled {
             0
         } else {
             match std::env::var("AILOCALMIND_GPU_LAYERS")
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok())
             {
-                Some(manual) => {
-                    eprintln!("[llama] GPU layers override via AILOCALMIND_GPU_LAYERS={}", manual);
-                    manual
-                }
+                Some(manual) => manual,
                 None => {
                     let gpu = gpu_detect::detect_gpu();
-                    let layers = gpu_detect::recommended_gpu_layers(&gpu, model_size_for_gpu);
-                    eprintln!(
-                        "[llama] GPU: {} ({}MB VRAM, backend={}), offloading {} layers",
-                        gpu.name, gpu.vram_mb, gpu.backend, layers
-                    );
-                    layers
+                    gpu_detect::recommended_gpu_layers(&gpu, model_size_for_gpu)
                 }
             }
         };
 
-        let loaded = tokio::task::spawn_blocking(move || -> Result<LoadedModel, InferenceError> {
-            // Use global backend singleton — init once, reuse forever
-            let backend = LLAMA_BACKEND.get_or_init(|| {
-                eprintln!("[llama] initializing llama backend (one-time)");
-                LlamaBackendInit::init().expect("Failed to init llama backend")
-            });
-
-            let model_params = LlamaModelParams::default()
-                .with_n_gpu_layers(n_gpu_layers);
-
-            let model =
-                LlamaModel::load_from_file(&backend, &path_clone, &model_params).map_err(|e| {
-                    InferenceError::ModelLoadFailed(format!("Failed to load model: {}", e))
-                })?;
-
-            eprintln!("[llama] model {} loaded successfully", model_id_owned);
-
-            Ok(LoadedModel {
-                model,
-                model_id: model_id_owned,
-                ctx_size,
-                gpu_layers: n_gpu_layers,
-            })
+        Ok(ModelSpec {
+            model_id: active_id,
+            model_path,
+            max_ctx_size: info.ctx_size,
+            gpu_layers,
         })
-        .await
-        .map_err(|e| InferenceError::ModelLoadFailed(format!("Task join error: {}", e)))??;
-
-        let mut guard = self.loaded_model.lock().await;
-        *guard = Some(loaded);
-        Ok(())
     }
 
-    /// Run inference and return generated text.
-    /// If `max_tokens_cap` is Some, it overrides the default max generation length.
+    async fn load_model_if_needed(&self) -> Result<(), InferenceError> {
+        let spec = self.resolve_active_spec().await?;
+        let (tx, rx) = oneshot::channel();
+        self.worker_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(WorkerCommand::EnsureLoaded { spec, reply: tx })
+            .map_err(|_| {
+                InferenceError::ModelLoadFailed("Inference worker terminated".to_string())
+            })?;
+
+        let res = rx
+            .await
+            .map_err(|_| InferenceError::ModelLoadFailed("Worker dropped reply".to_string()))?;
+
+        if res.is_err() {
+            let loaded_snapshot = self
+                .loaded_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some((loaded_id, _)) = loaded_snapshot {
+                let mut active = self.active_model_id.lock().await;
+                eprintln!(
+                    "[llama] model load failed, reverting active model to {}",
+                    loaded_id
+                );
+                *active = loaded_id;
+            }
+        }
+        res
+    }
+
+    async fn run_inference_stream(
+        &self,
+        prompt: &str,
+        json_mode: bool,
+        max_tokens_cap: Option<usize>,
+        cancel: Arc<AtomicBool>,
+        on_token: Option<Box<dyn FnMut(String) + Send>>,
+    ) -> Result<StreamResult, InferenceError> {
+        let spec = self.resolve_active_spec().await?;
+        {
+            let mut guard = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(cancel.clone());
+        }
+
+        let (tx, rx) = oneshot::channel();
+        let send_res = self
+            .worker_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(WorkerCommand::Generate(GenerateRequest {
+                spec,
+                prompt: prompt.to_string(),
+                json_mode,
+                max_tokens_cap,
+                cancel: cancel.clone(),
+                on_token,
+                reply: tx,
+            }));
+
+        if send_res.is_err() {
+            let mut guard = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().map(|c| Arc::ptr_eq(c, &cancel)).unwrap_or(false) {
+                *guard = None;
+            }
+            return Err(InferenceError::InferenceFailed(
+                "Inference worker terminated".to_string(),
+            ));
+        }
+
+        let result = rx
+            .await
+            .map_err(|_| InferenceError::InferenceFailed("Worker dropped reply".to_string()))?;
+
+        let mut guard = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().map(|c| Arc::ptr_eq(c, &cancel)).unwrap_or(false) {
+            *guard = None;
+        }
+        result
+    }
+
     async fn run_inference(
         &self,
         prompt: &str,
         json_mode: bool,
     ) -> Result<String, InferenceError> {
-        self.run_inference_capped(prompt, json_mode, None).await
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = self
+            .run_inference_stream(prompt, json_mode, None, cancel, None)
+            .await?;
+        Ok(res.full_text)
     }
 
-    /// Run inference with an optional hard cap on generated tokens.
     async fn run_inference_capped(
         &self,
         prompt: &str,
         json_mode: bool,
         max_tokens_cap: Option<usize>,
     ) -> Result<String, InferenceError> {
-        self.load_model_if_needed().await?;
-
-        let prompt_owned = prompt.to_string();
-        let loaded_model = self.loaded_model.clone();
-        let speed_tps = self.last_gen_speed_tps.clone();
-
-        tokio::task::spawn_blocking(move || -> Result<String, InferenceError> {
-            let start = std::time::Instant::now();
-
-            let rt = tokio::runtime::Handle::current();
-            let guard = rt.block_on(loaded_model.lock());
-            let loaded = guard.as_ref().ok_or_else(|| {
-                InferenceError::InferenceFailed("Model not loaded".to_string())
-            })?;
-
-            let ctx_size = loaded.ctx_size;
-
-            // Cap threads for CPU inference
-            let n_cpus = std::thread::available_parallelism()
-                .map(|p| p.get() as u32)
-                .unwrap_or(4);
-            let n_threads = n_cpus.min(MAX_THREADS) as i32;
-
-            let ctx_params = LlamaContextParams::default()
-                .with_n_ctx(Some(NonZeroU32::new(ctx_size).unwrap()))
-                .with_n_batch(batch_size(ctx_size))
-                .with_n_threads(n_threads)
-                .with_n_threads_batch(n_threads)
-                .with_type_k(KvCacheType::Q8_0)   // quantize K cache — ~50% VRAM saving
-                .with_type_v(KvCacheType::Q8_0);   // quantize V cache — negligible quality loss
-
-            let mut ctx =
-                loaded
-                    .model
-                    .new_context(LLAMA_BACKEND.get().expect("backend not initialized"), ctx_params)
-                    .map_err(|e| {
-                        InferenceError::InferenceFailed(format!(
-                            "Failed to create context: {}", e
-                        ))
-                    })?;
-
-            // /no_think is now placed in the user message by the frontend
-            let tokens_list = loaded
-                .model
-                .str_to_token(&prompt_owned, AddBos::Always)
-                .map_err(|e| {
-                    InferenceError::InferenceFailed(format!("Tokenization failed: {}", e))
-                })?;
-
-            let token_count = tokens_list.len();
-            eprintln!("[llama] prompt tokenized: {} tokens (ctx_size={})", token_count, ctx_size);
-
-            // Truncate prompt if too long (keep last tokens = most recent context)
-            let max_prompt = ctx_size as usize - 64; // leave room for generation
-            let tokens_list = if token_count > max_prompt {
-                eprintln!("[llama] prompt too long, truncating {} → {}", token_count, max_prompt);
-                tokens_list[token_count - max_prompt..].to_vec()
-            } else {
-                tokens_list
-            };
-            let token_count = tokens_list.len();
-
-            if tokens_list.is_empty() {
-                return Err(InferenceError::InferenceFailed("Empty prompt after tokenization".to_string()));
-            }
-
-            // Evaluate prompt in smaller batches for better CPU performance
-            let prefill_start = std::time::Instant::now();
-            let n_batch = batch_size(ctx_size) as usize;
-            let mut batch = LlamaBatch::new(n_batch, 1);
-
-            for (i, chunk) in tokens_list.chunks(n_batch).enumerate() {
-                batch.clear();
-                let offset = i * n_batch;
-                for (j, &token) in chunk.iter().enumerate() {
-                    let pos = (offset + j) as i32;
-                    let is_last = offset + j == token_count - 1;
-                    batch.add(token, pos, &[0], is_last).map_err(|e| {
-                        InferenceError::InferenceFailed(format!("Batch add failed: {}", e))
-                    })?;
-                }
-                ctx.decode(&mut batch).map_err(|e| {
-                    InferenceError::InferenceFailed(format!("Prompt decode failed: {}", e))
-                })?;
-            }
-
-            let prefill_ms = prefill_start.elapsed().as_millis();
-            eprintln!("[llama] prefill: {} tokens in {}ms ({:.0} tok/s)",
-                token_count, prefill_ms,
-                if prefill_ms > 0 { token_count as f64 / (prefill_ms as f64 / 1000.0) } else { 0.0 });
-
-            // Set up sampler
-            let mut sampler = if json_mode {
-                LlamaSampler::chain_simple([
-                    LlamaSampler::temp(0.1),
-                    LlamaSampler::dist(42),
-                ])
-            } else {
-                LlamaSampler::chain_simple([
-                    LlamaSampler::temp(0.7),
-                    LlamaSampler::top_p(0.9, 1),
-                    LlamaSampler::dist(1234),
-                ])
-            };
-
-            let mut output_bytes: Vec<u8> = Vec::new();
-            // n_cur tracks the KV cache position for the next token.
-            // Must use total token_count, NOT batch.n_tokens() which only
-            // reflects the last prefill chunk size when prompt spans multiple batches.
-            let mut n_cur = token_count as i32;
-            let eos_token = loaded.model.token_eos();
-            let default_max = max_gen_tokens(ctx_size);
-            let capped = match max_tokens_cap {
-                Some(cap) => default_max.min(cap),
-                None => default_max,
-            };
-            let max_gen = (ctx_size as usize - token_count).min(capped);
-            eprintln!("[llama] generating up to {} tokens…", max_gen);
-
-            // Repetition detection
-            let rep_window: usize = 40;
-            let mut rep_count: usize = 0;
-            let gen_start = std::time::Instant::now();
-
-            for token_idx in 0..max_gen {
-                let token = sampler.sample(&ctx, -1);
-                sampler.accept(token);
-
-                if token == eos_token || loaded.model.is_eog_token(token) {
-                    eprintln!("[llama] stop token at position {}", token_idx);
-                    break;
-                }
-
-                let bytes = loaded
-                    .model
-                    .token_to_bytes(token, Special::Tokenize)
-                    .map_err(|e| {
-                        InferenceError::InferenceFailed(format!(
-                            "Token to bytes failed: {}", e
-                        ))
-                    })?;
-
-                output_bytes.extend_from_slice(&bytes);
-
-                // Check for repetition
-                if output_bytes.len() >= rep_window * 2 {
-                    let len = output_bytes.len();
-                    let last = &output_bytes[len - rep_window..];
-                    let prev = &output_bytes[len - rep_window * 2..len - rep_window];
-                    if last == prev {
-                        rep_count += 1;
-                        if rep_count >= 3 {
-                            eprintln!("[llama] repetition detected at token {}, stopping", token_idx);
-                            output_bytes.truncate(len - rep_window * 2);
-                            break;
-                        }
-                    } else {
-                        rep_count = 0;
-                    }
-                }
-
-                // Prepare next batch
-                batch.clear();
-                batch.add(token, n_cur, &[0], true).map_err(|e| {
-                    InferenceError::InferenceFailed(format!("Batch add failed: {}", e))
-                })?;
-
-                ctx.decode(&mut batch).map_err(|e| {
-                    InferenceError::InferenceFailed(format!("Decode failed: {}", e))
-                })?;
-
-                n_cur += 1;
-            }
-
-            let gen_ms = gen_start.elapsed().as_millis();
-            let n_gen = n_cur as usize - token_count;
-            let total_ms = start.elapsed().as_millis();
-            let tps = if gen_ms > 0 { n_gen as f64 / (gen_ms as f64 / 1000.0) } else { 0.0 };
-            eprintln!("[llama] generation: {} tokens in {}ms ({:.1} tok/s), total: {}ms",
-                n_gen, gen_ms, tps, total_ms);
-
-            // Record speed for frontend display
-            speed_tps.store((tps as f32).to_bits(), Ordering::Relaxed);
-
-            let output = String::from_utf8_lossy(&output_bytes).into_owned();
-
-            // For JSON mode, try to extract just the JSON object
-            if json_mode {
-                if let Some(json_str) = extract_json_object(&output) {
-                    return Ok(json_str);
-                }
-            }
-
-            Ok(output.trim().to_string())
-        })
-        .await
-        .map_err(|e| InferenceError::InferenceFailed(format!("Task join error: {}", e)))?
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = self
+            .run_inference_stream(prompt, json_mode, max_tokens_cap, cancel, None)
+            .await?;
+        Ok(res.full_text)
     }
 }
 
@@ -975,24 +1379,54 @@ fn extract_json_object(text: &str) -> Option<String> {
 #[async_trait]
 impl LocalInference for LlamaCppBackend {
     async fn is_available(&self) -> bool {
-        self.list_models().iter().any(|m| self.is_file_downloaded(&m.filename))
+        self.list_models()
+            .iter()
+            .any(|m| self.is_file_downloaded(&m.filename))
     }
 
     async fn generate(&self, prompt: &str, _model: &str) -> Result<String, InferenceError> {
         self.run_inference(prompt, false).await
     }
 
+    async fn generate_stream(
+        &self,
+        prompt: &str,
+        _model: &str,
+        cancel: Arc<AtomicBool>,
+        on_token: Box<dyn FnMut(String) + Send>,
+    ) -> Result<StreamResult, InferenceError> {
+        self.run_inference_stream(prompt, false, None, cancel, Some(on_token))
+            .await
+    }
+
+    fn cancel_generation(&self) {
+        if let Some(flag) = self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
     async fn generate_json(&self, prompt: &str) -> Result<String, InferenceError> {
         self.run_inference(prompt, true).await
     }
 
-    async fn generate_json_short(&self, prompt: &str, max_tokens: usize) -> Result<String, InferenceError> {
-        self.run_inference_capped(prompt, true, Some(max_tokens)).await
+    async fn generate_json_short(
+        &self,
+        prompt: &str,
+        max_tokens: usize,
+    ) -> Result<String, InferenceError> {
+        self.run_inference_capped(prompt, true, Some(max_tokens))
+            .await
     }
 
     async fn ensure_model(&self, model_name: &str) -> Result<(), InferenceError> {
         let all_models = self.list_models();
-        let info = all_models.iter()
+        let info = all_models
+            .iter()
             .find(|m| m.id == model_name || m.filename == model_name)
             .cloned();
 
@@ -1001,12 +1435,13 @@ impl LocalInference for LlamaCppBackend {
                 return Ok(());
             }
             self.download_model_by_id(&info.id).await
+        } else if model_name.is_empty() || model_name == "Qwen3-8B-Q4_K_M.gguf" {
+            self.download_model_by_id("qwen3-8b").await
         } else {
-            if model_name.is_empty() || model_name == "Qwen3-8B-Q4_K_M.gguf" {
-                self.download_model_by_id("qwen3-8b").await
-            } else {
-                Err(InferenceError::ModelNotFound(format!("Unknown model: {}", model_name)))
-            }
+            Err(InferenceError::ModelNotFound(format!(
+                "Unknown model: {}",
+                model_name
+            )))
         }
     }
 
@@ -1027,17 +1462,24 @@ impl LocalInference for LlamaCppBackend {
         let info = Self::get_active_model_info_sync(&active_id, &self.models_dir);
 
         let (is_downloaded, model_name, model_size) = if let Some(info) = &info {
-            (self.is_file_downloaded(&info.filename), info.filename.clone(), info.size_bytes)
+            (
+                self.is_file_downloaded(&info.filename),
+                info.filename.clone(),
+                info.size_bytes,
+            )
         } else {
             (false, active_id.clone(), 0)
         };
 
-        let (is_loaded, gpu_layers) = self.loaded_model.try_lock()
-            .map(|g| match g.as_ref() {
-                Some(l) if l.model_id == active_id => (true, l.gpu_layers),
-                _ => (false, 0),
-            })
-            .unwrap_or((true, 0));
+        let (is_loaded, gpu_layers) = match self
+            .loaded_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            Some((id, layers)) if id == &active_id => (true, *layers),
+            _ => (false, 0),
+        };
 
         let progress = self.download_progress.load(Ordering::Relaxed);
 
@@ -1057,6 +1499,57 @@ impl LocalInference for LlamaCppBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_longest_common_prefix() {
+        assert_eq!(longest_common_prefix::<i32>(&[], &[1, 2]), 0);
+        assert_eq!(longest_common_prefix(&[1, 2, 3], &[1, 2, 4]), 2);
+        assert_eq!(longest_common_prefix(&[1, 2, 3], &[1, 2, 3]), 3);
+        assert_eq!(longest_common_prefix(&[9, 2, 3], &[1, 2, 3]), 0);
+    }
+
+    #[test]
+    fn test_extract_valid_utf8_prefix_multibyte() {
+        let mut buf = Vec::new();
+        let emoji = "🎉".as_bytes(); // 4 bytes
+        buf.extend_from_slice(b"hi ");
+        buf.extend_from_slice(&emoji[..2]);
+        let part1 = extract_valid_utf8_prefix(&mut buf);
+        assert_eq!(part1, "hi ");
+        assert_eq!(buf, &emoji[..2]);
+
+        buf.extend_from_slice(&emoji[2..]);
+        let part2 = extract_valid_utf8_prefix(&mut buf);
+        assert_eq!(part2, "🎉");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_extract_valid_utf8_prefix_invalid_bytes() {
+        let mut buf = vec![b'a', 0xFF, b'b'];
+        let out = extract_valid_utf8_prefix(&mut buf);
+        assert_eq!(out, "a\u{FFFD}b");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_initial_ctx_size_and_override() {
+        assert_eq!(initial_ctx_size(32768, None), 8192);
+        assert_eq!(initial_ctx_size(4096, None), 4096);
+        assert_eq!(initial_ctx_size(32768, Some(16384)), 16384);
+        assert_eq!(initial_ctx_size(32768, Some(65536)), 32768);
+        assert_eq!(initial_ctx_size(32768, Some(100)), 8192);
+    }
+
+    #[test]
+    fn test_compute_thread_counts() {
+        for cpus in [1, 4, 8, 16, 32] {
+            let (decode, batch) = compute_thread_counts(cpus);
+            assert!(decode >= 1);
+            assert!(batch >= decode);
+            assert!(batch <= 12);
+        }
+    }
 
     #[test]
     fn test_extract_json_object() {

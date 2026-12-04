@@ -6,10 +6,13 @@ use gliner::model::GLiNER;
 use log::info;
 use orp::params::RuntimeParameters;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+const ENTITY_CACHE_CAP: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Model Registry
@@ -179,11 +182,14 @@ const PII_LABELS: &[&str] = &[
 // Backend
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct GlinerBackend {
     models_dir: PathBuf,
     download_progress: Arc<AtomicU8>,
     loaded_model: Arc<Mutex<Option<LoadedGliner>>>,
     loaded_model_id: Arc<Mutex<Option<String>>>,
+    /// In-memory-only LRU cache for non-incognito GLiNER spans.
+    entity_cache: Arc<std::sync::Mutex<Vec<([u8; 32], Vec<DetectedEntity>)>>>,
 }
 
 struct LoadedGliner {
@@ -210,6 +216,7 @@ impl GlinerBackend {
             download_progress: Arc::new(AtomicU8::new(0)),
             loaded_model: Arc::new(Mutex::new(None)),
             loaded_model_id: Arc::new(Mutex::new(None)),
+            entity_cache: Arc::new(std::sync::Mutex::new(Vec::with_capacity(ENTITY_CACHE_CAP))),
         })
     }
 
@@ -348,8 +355,16 @@ impl GlinerBackend {
         self.download_progress.load(Ordering::Relaxed)
     }
 
+    /// Clear all cached entity detections (e.g., on profile switch or model change).
+    pub fn clear_cache(&self) {
+        if let Ok(mut cache) = self.entity_cache.lock() {
+            cache.clear();
+        }
+    }
+
     /// Delete a downloaded model.
     pub fn delete_model(&self, model_id: &str) -> Result<(), String> {
+        self.clear_cache();
         // Unload if this model is currently loaded
         {
             let rt = tokio::runtime::Handle::current();
@@ -392,16 +407,20 @@ impl GlinerBackend {
         let model_id_owned = model_id.to_string();
         let loaded_model = self.loaded_model.clone();
         let loaded_model_id = self.loaded_model_id.clone();
+        self.clear_cache();
 
         info!("Loading GLiNER model {} from {}", model_id, model_dir.display());
 
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             let tokenizer_str = tokenizer_path.to_string_lossy().to_string();
             let onnx_str = onnx_path.to_string_lossy().to_string();
+            let ort_threads = std::thread::available_parallelism()
+                .map(|n| (n.get() / 2).clamp(2, 8))
+                .unwrap_or(4);
 
             let model = GLiNER::<SpanMode>::new(
                 Parameters::default(),
-                RuntimeParameters::default(),
+                RuntimeParameters::default().with_threads(ort_threads),
                 &tokenizer_str,
                 &onnx_str,
             )
@@ -432,23 +451,86 @@ impl GlinerBackend {
         None
     }
 
+    fn compute_cache_key(
+        model_id: &str,
+        threshold: f32,
+        enabled_labels: Option<&[String]>,
+        text: &str,
+    ) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(model_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(threshold.to_bits().to_le_bytes());
+        hasher.update(b"\0");
+        if let Some(labels) = enabled_labels {
+            let mut sorted: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+            sorted.sort_unstable();
+            for l in sorted {
+                hasher.update(l.as_bytes());
+                hasher.update(b",");
+            }
+        } else {
+            hasher.update(b"*");
+        }
+        hasher.update(b"\0");
+        hasher.update(text.as_bytes());
+        hasher.finalize().into()
+    }
+
+    fn cache_get(&self, key: &[u8; 32]) -> Option<Vec<DetectedEntity>> {
+        let mut guard = self.entity_cache.lock().ok()?;
+        let pos = guard.iter().position(|(k, _)| k == key)?;
+        let entry = guard.remove(pos);
+        let entities = entry.1.clone();
+        guard.insert(0, entry);
+        Some(entities)
+    }
+
+    fn cache_insert(&self, key: [u8; 32], entities: Vec<DetectedEntity>) {
+        if let Ok(mut guard) = self.entity_cache.lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+                guard.remove(pos);
+            } else if guard.len() >= ENTITY_CACHE_CAP {
+                guard.pop();
+            }
+            guard.insert(0, (key, entities));
+        }
+    }
+
     /// Detect PII entities in text using GLiNER zero-shot NER.
     pub async fn detect_pii(
         &self,
         text: &str,
         confidence_threshold: Option<f32>,
         enabled_labels: Option<Vec<String>>,
+        use_cache: bool,
     ) -> Result<Vec<DetectedEntity>, String> {
         let model_id = self
             .first_downloaded_model_id()
             .ok_or("No GLiNER model downloaded. Please download one in Settings.")?;
+
+        let threshold = confidence_threshold.unwrap_or(0.4_f32);
+        let cache_key = if use_cache {
+            let key = Self::compute_cache_key(
+                &model_id,
+                threshold,
+                enabled_labels.as_deref(),
+                text,
+            );
+            if let Some(cached) = self.cache_get(&key) {
+                return Ok(cached);
+            }
+            Some(key)
+        } else {
+            None
+        };
 
         self.load_model(&model_id).await?;
 
         let text_owned = text.to_string();
         let loaded_model = self.loaded_model.clone();
 
-        tokio::task::spawn_blocking(move || -> Result<Vec<DetectedEntity>, String> {
+        let entities = tokio::task::spawn_blocking(move || -> Result<Vec<DetectedEntity>, String> {
             let rt = tokio::runtime::Handle::current();
             let guard = rt.block_on(loaded_model.lock());
             let loaded = guard
@@ -463,7 +545,6 @@ impl GlinerBackend {
                 .inference(input)
                 .map_err(|e| format!("GLiNER inference failed: {}", e))?;
 
-            let threshold = confidence_threshold.unwrap_or(0.4_f32);
             let mut entities = Vec::new();
             for spans in output.spans {
                 for span in spans {
@@ -490,7 +571,13 @@ impl GlinerBackend {
             Ok(entities)
         })
         .await
-        .map_err(|e| format!("Task join error: {}", e))?
+        .map_err(|e| format!("Task join error: {}", e))??;
+
+        if let Some(key) = cache_key {
+            self.cache_insert(key, entities.clone());
+        }
+
+        Ok(entities)
     }
 
     /// Get the absolute path to the models directory (for "Open Folder").
@@ -536,5 +623,44 @@ mod tests {
         for m in &models {
             assert!(m.source_url.starts_with("https://huggingface.co/"));
         }
+    }
+
+    #[test]
+    fn test_cache_key_sensitivity_and_label_order_invariance() {
+        let k1 = GlinerBackend::compute_cache_key("gliner-small", 0.4, None, "hello");
+        let k2 = GlinerBackend::compute_cache_key("gliner-multi", 0.4, None, "hello");
+        let k3 = GlinerBackend::compute_cache_key("gliner-small", 0.6, None, "hello");
+        let k4 = GlinerBackend::compute_cache_key("gliner-small", 0.4, None, "world");
+        let labels_a = vec!["person name".to_string(), "email address".to_string()];
+        let labels_b = vec!["email address".to_string(), "person name".to_string()];
+        let k5 = GlinerBackend::compute_cache_key("gliner-small", 0.4, Some(&labels_a), "hello");
+        let k6 = GlinerBackend::compute_cache_key("gliner-small", 0.4, Some(&labels_b), "hello");
+
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k1, k4);
+        assert_ne!(k1, k5);
+        assert_eq!(k5, k6);
+    }
+
+    #[test]
+    fn test_entity_cache_eviction_and_clear() {
+        let backend = GlinerBackend::new().unwrap();
+        for i in 0..(ENTITY_CACHE_CAP + 20) {
+            let key = GlinerBackend::compute_cache_key("gliner-small", 0.4, None, &format!("msg-{i}"));
+            backend.cache_insert(key, vec![]);
+        }
+        {
+            let guard = backend.entity_cache.lock().unwrap();
+            assert_eq!(guard.len(), ENTITY_CACHE_CAP);
+        }
+        // Oldest entry ("msg-0") was evicted
+        let oldest = GlinerBackend::compute_cache_key("gliner-small", 0.4, None, "msg-0");
+        assert!(backend.cache_get(&oldest).is_none());
+
+        // Clear removes everything
+        backend.clear_cache();
+        let guard = backend.entity_cache.lock().unwrap();
+        assert!(guard.is_empty());
     }
 }

@@ -64,7 +64,7 @@ export const test = base.extend<{ page: Page }>({
     //   - clearing via addInitScript would re-run on EVERY navigation, wiping state that the
     //     reload-persistence tests (e.g. 02-vault-operations' page.reload()) depend on — so we
     //     clear imperatively, exactly once, here.
-    await page.goto("http://localhost:5173");
+    await page.goto(`http://localhost:${process.env.E2E_PORT || "5173"}`);
     await page.evaluate(() => {
       localStorage.clear();
       indexedDB.deleteDatabase("PrivateAssistantDB");

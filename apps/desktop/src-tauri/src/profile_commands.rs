@@ -9,27 +9,30 @@ use tauri::State;
 
 /// Parse a file (PDF or DOCX) and extract text
 #[tauri::command]
-pub fn parse_document(file_path: String) -> Result<ParsedDocumentDto, String> {
+pub async fn parse_document(file_path: String) -> Result<ParsedDocumentDto, String> {
     info!("Parsing document: {}", file_path);
 
-    let path = std::path::Path::new(&file_path);
-
-    match file_parsers::parse_file(path) {
-        Ok(doc) => {
-            info!("Document parsed successfully");
-            Ok(ParsedDocumentDto {
-                filename: doc.filename,
-                file_type: doc.file_type,
-                text_content: doc.text_content,
-                page_count: doc.structure.page_count,
-                document_type: doc.structure.document_type,
-            })
+    tokio::task::spawn_blocking(move || {
+        let path = std::path::Path::new(&file_path);
+        match file_parsers::parse_file(path) {
+            Ok(doc) => {
+                info!("Document parsed successfully");
+                Ok(ParsedDocumentDto {
+                    filename: doc.filename,
+                    file_type: doc.file_type,
+                    text_content: doc.text_content,
+                    page_count: doc.structure.page_count,
+                    document_type: doc.structure.document_type,
+                })
+            }
+            Err(e) => {
+                error!("Failed to parse document: {}", e);
+                Err(format!("Failed to parse document: {}", e))
+            }
         }
-        Err(e) => {
-            error!("Failed to parse document: {}", e);
-            Err(format!("Failed to parse document: {}", e))
-        }
-    }
+    })
+    .await
+    .map_err(|e| format!("Document parsing task failed: {}", e))?
 }
 
 /// Find matching persons by name

@@ -2,6 +2,10 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import type { Conversation, Message, Project, PersonalContext } from "@/types";
 import { db, dbOps, type LocalConversation, type LocalMessage, type LocalProject, type LocalContext } from "@/lib/db";
+import { initStorageAdapter } from "@/lib/storage-adapter";
+import { perfSpan } from "@/utils/perf";
+
+const inFlightLoads = new Map<string, Promise<void>>();
 
 interface ChatStore {
   // Data
@@ -15,9 +19,11 @@ interface ChatStore {
   isLoading: boolean;
   streamingContent: string;
   isInitialized: boolean;
+  loadedConversationIds: Record<string, boolean>;
 
-  // Initialization
+  // Initialization & lazy message loading
   initialize: () => Promise<void>;
+  loadConversationMessages: (conversationId: string) => Promise<void>;
 
   // Conversation actions
   createConversation: (
@@ -137,24 +143,35 @@ export const useChatStore = create<ChatStore>()(
       isLoading: false,
       streamingContent: "",
       isInitialized: false,
+      loadedConversationIds: {},
 
-      // Initialize: Load data from IndexedDB
+      // Initialize: Load conversation metadata and ONLY the active conversation's messages
       initialize: async () => {
         if (get().isInitialized) return;
+        const endInit = perfSpan("chat:initialize");
 
         try {
-          // Load all data from IndexedDB
+          await initStorageAdapter().catch(() => {});
+          // Load metadata from active storage backend (SQLite on Tauri desktop, Dexie otherwise)
           const [convs, projs, ctxs] = await Promise.all([
-            db.conversations.filter(c => !c.deleted).toArray(),
-            db.projects.filter(p => !p.deleted).toArray(),
-            db.contexts.filter(c => !c.deleted).toArray(),
+            dbOps.listConversations
+              ? dbOps.listConversations()
+              : db.conversations.filter(c => !c.deleted).toArray(),
+            dbOps.listProjects
+              ? dbOps.listProjects()
+              : db.projects.filter(p => !p.deleted).toArray(),
+            dbOps.listContexts
+              ? dbOps.listContexts()
+              : db.contexts.filter(c => !c.deleted).toArray(),
           ]);
 
-          // Load messages for all conversations
           const messagesMap: Record<string, Message[]> = {};
-          for (const conv of convs) {
-            const msgs = await dbOps.getMessagesByConversation(conv.id);
-            messagesMap[conv.id] = msgs.map(toMessage);
+          const loadedIds: Record<string, boolean> = {};
+          const activeId = get().currentConversationId;
+          if (activeId && convs.some((c) => c.id === activeId)) {
+            const msgs = await dbOps.getMessagesByConversation(activeId);
+            messagesMap[activeId] = msgs.map(toMessage);
+            loadedIds[activeId] = true;
           }
 
           set({
@@ -162,6 +179,7 @@ export const useChatStore = create<ChatStore>()(
               b.updatedAt.getTime() - a.updatedAt.getTime()
             ),
             messages: messagesMap,
+            loadedConversationIds: loadedIds,
             projects: projs.map(toProject),
             contexts: ctxs.map(toContext),
             isInitialized: true,
@@ -169,7 +187,55 @@ export const useChatStore = create<ChatStore>()(
         } catch (error) {
           console.error("Failed to initialize chat store from IndexedDB:", error);
           set({ isInitialized: true });
+        } finally {
+          endInit();
         }
+      },
+
+      loadConversationMessages: async (conversationId) => {
+        if (!conversationId) return;
+        if (get().loadedConversationIds[conversationId]) return;
+
+        const conv = get().conversations.find((c) => c.id === conversationId);
+        if (conv?.isIncognito) {
+          set((state) => ({
+            loadedConversationIds: {
+              ...state.loadedConversationIds,
+              [conversationId]: true,
+            },
+          }));
+          return;
+        }
+
+        const existingFlight = inFlightLoads.get(conversationId);
+        if (existingFlight) return existingFlight;
+
+        const promise = (async () => {
+          try {
+            const localMsgs = await dbOps.getMessagesByConversation(conversationId);
+            const loaded = localMsgs.map(toMessage);
+            set((state) => {
+              const existing = state.messages[conversationId] || [];
+              const seen = new Set(loaded.map((m) => m.id));
+              const merged = [...loaded, ...existing.filter((m) => !seen.has(m.id))];
+              return {
+                messages: {
+                  ...state.messages,
+                  [conversationId]: merged,
+                },
+                loadedConversationIds: {
+                  ...state.loadedConversationIds,
+                  [conversationId]: true,
+                },
+              };
+            });
+          } finally {
+            inFlightLoads.delete(conversationId);
+          }
+        })();
+
+        inFlightLoads.set(conversationId, promise);
+        return promise;
       },
 
       // Conversation actions
@@ -208,13 +274,19 @@ export const useChatStore = create<ChatStore>()(
         set((state) => ({
           conversations: [conversation, ...state.conversations],
           messages: { ...state.messages, [id]: [] },
+          loadedConversationIds: { ...state.loadedConversationIds, [id]: true },
           currentConversationId: id,
         }));
 
         return id;
       },
 
-      selectConversation: (id) => set({ currentConversationId: id }),
+      selectConversation: (id) => {
+        set({ currentConversationId: id });
+        if (id) {
+          void get().loadConversationMessages(id);
+        }
+      },
 
       deleteConversation: async (id) => {
         const conv = get().conversations.find(c => c.id === id);
@@ -232,9 +304,11 @@ export const useChatStore = create<ChatStore>()(
 
         set((state) => {
           const { [id]: _, ...remainingMessages } = state.messages;
+          const { [id]: __, ...remainingLoaded } = state.loadedConversationIds;
           return {
             conversations: state.conversations.filter((c) => c.id !== id),
             messages: remainingMessages,
+            loadedConversationIds: remainingLoaded,
             currentConversationId:
               state.currentConversationId === id
                 ? null
@@ -351,6 +425,9 @@ export const useChatStore = create<ChatStore>()(
         // Skip persistence for incognito conversations
         const conv = get().conversations.find(c => c.id === conversationId);
         if (!conv?.isIncognito) {
+          if (!get().loadedConversationIds[conversationId]) {
+            await get().loadConversationMessages(conversationId);
+          }
           await dbOps.createMessage({
             id,
             conversationId,
@@ -420,6 +497,9 @@ export const useChatStore = create<ChatStore>()(
         // Skip persistence for incognito conversations
         const conv = get().conversations.find(c => c.id === conversationId);
         if (!conv?.isIncognito) {
+          if (!get().loadedConversationIds[conversationId]) {
+            await get().loadConversationMessages(conversationId);
+          }
           await dbOps.createMessage({
             id,
             conversationId,
@@ -464,7 +544,7 @@ export const useChatStore = create<ChatStore>()(
       },
 
       approveMessage: async (messageId) => {
-        await db.messages.update(messageId, { approvalStatus: 'approved' });
+        await dbOps.updateMessage(messageId, { approvalStatus: 'approved' });
 
         // Update State
         set((state) => {
@@ -527,7 +607,11 @@ export const useChatStore = create<ChatStore>()(
 
       updateProject: async (id, updates) => {
         const now = new Date();
-        await db.projects.update(id, { ...updates, updatedAt: now });
+        if (dbOps.updateProject) {
+          await dbOps.updateProject(id, { ...updates, updatedAt: now });
+        } else {
+          await db.projects.update(id, { ...updates, updatedAt: now });
+        }
 
         set((state) => ({
           projects: state.projects.map((p) =>
@@ -537,12 +621,16 @@ export const useChatStore = create<ChatStore>()(
       },
 
       deleteProject: async (id) => {
-        await db.projects.delete(id);
+        if (dbOps.deleteProject) {
+          await dbOps.deleteProject(id);
+        } else {
+          await db.projects.delete(id);
+        }
 
         // Update conversations that were in this project
-        const convs = await db.conversations.where("projectId").equals(id).toArray();
+        const convs = get().conversations.filter((c) => c.projectId === id);
         for (const conv of convs) {
-          await db.conversations.update(conv.id, { projectId: undefined });
+          await dbOps.updateConversation(conv.id, { projectId: undefined });
         }
 
         set((state) => ({
@@ -595,7 +683,11 @@ export const useChatStore = create<ChatStore>()(
         const tokenCount = Math.ceil(newContent.length / 4);
         const now = new Date();
 
-        await db.contexts.update(id, { ...updates, tokenCount, updatedAt: now });
+        if (dbOps.updateContext) {
+          await dbOps.updateContext(id, { ...updates, tokenCount, updatedAt: now });
+        } else {
+          await db.contexts.update(id, { ...updates, tokenCount, updatedAt: now });
+        }
 
         set((state) => ({
           contexts: state.contexts.map((c) => {
@@ -606,13 +698,17 @@ export const useChatStore = create<ChatStore>()(
       },
 
       deleteContext: async (id) => {
-        await db.contexts.delete(id);
+        if (dbOps.deleteContext) {
+          await dbOps.deleteContext(id);
+        } else {
+          await db.contexts.delete(id);
+        }
 
         // Remove context from any conversations
-        const convs = await db.conversations.toArray();
+        const convs = get().conversations;
         for (const conv of convs) {
           if (conv.activeContextIds.includes(id)) {
-            await db.conversations.update(conv.id, {
+            await dbOps.updateConversation(conv.id, {
               activeContextIds: conv.activeContextIds.filter(cid => cid !== id),
             });
           }

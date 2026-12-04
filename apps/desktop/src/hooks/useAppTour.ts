@@ -1,12 +1,15 @@
-import { driver } from "driver.js";
-import "driver.js/dist/driver.css";
 import { useCallback } from "react";
 import { useWizardStore } from "@/stores/wizard";
 
 export function useAppTour() {
-  const { tourCompleted, setTourCompleted } = useWizardStore();
+  const tourCompleted = useWizardStore((s) => s.tourCompleted);
+  const setTourCompleted = useWizardStore((s) => s.setTourCompleted);
 
-  const startTour = useCallback(() => {
+  const startTour = useCallback(async () => {
+    const [{ driver }] = await Promise.all([
+      import("driver.js"),
+      import("driver.js/dist/driver.css"),
+    ]);
     const d = driver({
       showProgress: true,
       animate: true,
@@ -122,11 +125,18 @@ export function useAppTour() {
  * Highlights the key controls in the chat interface.
  */
 export function useFirstSendTour() {
-  const { firstSendTourCompleted, setFirstSendTourCompleted } = useWizardStore();
+  const firstSendTourCompleted = useWizardStore((s) => s.firstSendTourCompleted);
+  const setFirstSendTourCompleted = useWizardStore(
+    (s) => s.setFirstSendTourCompleted
+  );
 
-  const startFirstSendTour = useCallback(() => {
+  const startFirstSendTour = useCallback(async () => {
     if (firstSendTourCompleted) return;
 
+    const [{ driver }] = await Promise.all([
+      import("driver.js"),
+      import("driver.js/dist/driver.css"),
+    ]);
     const d = driver({
       showProgress: true,
       animate: true,

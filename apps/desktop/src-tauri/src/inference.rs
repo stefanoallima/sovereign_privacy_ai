@@ -1,5 +1,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -41,6 +43,34 @@ pub struct ModelStatus {
     pub last_gen_speed_tps: f32,
 }
 
+/// Streaming event emitted to frontend via Tauri Channel during local generation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", content = "data", rename_all = "camelCase")]
+pub enum StreamEvent {
+    Token {
+        text: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Done {
+        full_text: String,
+        tokens_generated: usize,
+        speed_tps: f32,
+        cancelled: bool,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Result metadata returned from a streaming generation run.
+#[derive(Debug, Clone)]
+pub struct StreamResult {
+    pub full_text: String,
+    pub tokens_generated: usize,
+    pub speed_tps: f32,
+    pub cancelled: bool,
+}
+
 /// Unified trait for local inference backends (llama.cpp or Ollama)
 #[async_trait]
 pub trait LocalInference: Send + Sync {
@@ -49,6 +79,39 @@ pub trait LocalInference: Send + Sync {
 
     /// Generate text from a prompt using optional model name
     async fn generate(&self, prompt: &str, model: &str) -> Result<String, InferenceError>;
+
+    /// Stream generated text chunks through `on_token` with cooperative cancellation.
+    /// Default implementation delegates to `generate` so non-streaming backends (e.g. Ollama)
+    /// compile and behave gracefully without changes.
+    async fn generate_stream(
+        &self,
+        prompt: &str,
+        model: &str,
+        cancel: Arc<AtomicBool>,
+        mut on_token: Box<dyn FnMut(String) + Send>,
+    ) -> Result<StreamResult, InferenceError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(StreamResult {
+                full_text: String::new(),
+                tokens_generated: 0,
+                speed_tps: 0.0,
+                cancelled: true,
+            });
+        }
+        let full_text = self.generate(prompt, model).await?;
+        if !full_text.is_empty() {
+            on_token(full_text.clone());
+        }
+        Ok(StreamResult {
+            full_text,
+            tokens_generated: 0,
+            speed_tps: 0.0,
+            cancelled: false,
+        })
+    }
+
+    /// Request cooperative cancellation of the currently active generation, if any.
+    fn cancel_generation(&self) {}
 
     /// Generate JSON-constrained output from a prompt
     async fn generate_json(&self, prompt: &str) -> Result<String, InferenceError>;

@@ -1,6 +1,8 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   redactForCloud,
+  redactKnownTermsBatch,
+  prepareRedactedPayload,
   glinerWindows,
   dropOverlappingEntities,
 } from "./cloud-redaction";
@@ -123,5 +125,95 @@ describe("dropOverlappingEntities (#9)", () => {
 
   it("prefers the longer span on a shared start", () => {
     expect(dropOverlappingEntities([e(0, 5), e(0, 10)])).toEqual([e(0, 10)]);
+  });
+});
+
+describe("redactKnownTermsBatch", () => {
+  beforeEach(() => {
+    usePiiVaultStore.getState().clear();
+    useUserContextStore.getState().createProfile("batch-test");
+  });
+
+  it("redacts multiple messages consistently in a single batch", async () => {
+    usePiiVaultStore.getState().addEntry("Mario Rossi", "person");
+    useUserContextStore.getState().ensureRedactTerm("email", "mario@example.com");
+
+    const { redacted, mappings } = await redactKnownTermsBatch([
+      "Hello Mario Rossi",
+      "Email mario@example.com for details",
+      "Nothing sensitive here",
+    ]);
+
+    expect(redacted[0]).not.toContain("Mario Rossi");
+    expect(redacted[1]).not.toContain("mario@example.com");
+    expect(redacted[2]).toBe("Nothing sensitive here");
+    expect([...mappings.values()]).toEqual(
+      expect.arrayContaining(["Mario Rossi", "mario@example.com"])
+    );
+  });
+});
+
+describe("prepareRedactedPayload", () => {
+  beforeEach(() => {
+    usePiiVaultStore.getState().clear();
+    useUserContextStore.getState().createProfile("prepare-payload-test");
+  });
+
+  it("falls back fail-closed to batch redaction when prepare_redacted_payload is unavailable", async () => {
+    usePiiVaultStore.getState().addEntry("Mario Rossi", "person");
+    const res = await prepareRedactedPayload(
+      ["My name is Mario Rossi", "What is box 3?"],
+      { runGlinerOnIndex: 1, useCache: false, persistNewTerms: false }
+    );
+
+    expect(res.messages[0]).not.toContain("Mario Rossi");
+    expect(res.messages[1]).toBe("What is box 3?");
+    expect([...res.mappings.values()]).toContain("Mario Rossi");
+  });
+
+  it("uses single prepare_redacted_payload IPC when supported and respects persistNewTerms=false", async () => {
+    const core = await import("@tauri-apps/api/core");
+    const invokeSpy = vi.spyOn(core, "invoke").mockResolvedValueOnce({
+      messages: ["Hi [PERSON_1]", "Email [EMAIL_1]"],
+      mappings: { "[PERSON_1]": "Luca", "[EMAIL_1]": "luca@test.nl" },
+      redactionCount: 2,
+      detectedEntities: [
+        { text: "Luca", label: "person", confidence: 0.9, start: 3, end: 7 },
+      ],
+      newTerms: [
+        { label: "person", value: "Luca", replacement: "[PERSON_1]" },
+      ],
+    });
+
+    const termsBefore =
+      useUserContextStore.getState().profiles[
+        useUserContextStore.getState().activeProfileId
+      ]?.customRedactTerms?.length ?? 0;
+
+    const res = await prepareRedactedPayload(
+      ["Hi Luca", "Email luca@test.nl"],
+      { runGlinerOnIndex: 0, useCache: false, persistNewTerms: false }
+    );
+
+    expect(invokeSpy).toHaveBeenCalledWith(
+      "prepare_redacted_payload",
+      expect.objectContaining({
+        messages: ["Hi Luca", "Email luca@test.nl"],
+        runGlinerOnIndex: 0,
+        useCache: false,
+      })
+    );
+    expect(res.messages).toEqual(["Hi [PERSON_1]", "Email [EMAIL_1]"]);
+    expect(res.mappings.get("[PERSON_1]")).toBe("Luca");
+    expect(res.newTerms).toHaveLength(1);
+
+    // Incognito mode (persistNewTerms: false) must NOT persist newly detected terms
+    const termsAfter =
+      useUserContextStore.getState().profiles[
+        useUserContextStore.getState().activeProfileId
+      ]?.customRedactTerms?.length ?? 0;
+    expect(termsAfter).toBe(termsBefore);
+
+    invokeSpy.mockRestore();
   });
 });

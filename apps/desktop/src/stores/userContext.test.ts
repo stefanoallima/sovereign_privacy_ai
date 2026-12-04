@@ -35,4 +35,34 @@ describe("redaction terms without a profile", () => {
     expect(s.profiles).toHaveLength(1);
     expect(s.activeProfileId).toBe(id);
   });
+
+  it("ensureRedactTermsBatch registers multiple terms in one store update and is idempotent", () => {
+    let notifications = 0;
+    const unsub = useUserContextStore.subscribe(() => {
+      notifications += 1;
+    });
+
+    const tokens = useUserContextStore.getState().ensureRedactTermsBatch([
+      { label: "Name", value: "Alice Example" },
+      { label: "Email", value: "alice@example.com" },
+      { label: "Name", value: "ALICE  Example" }, // duplicate within same batch
+    ]);
+
+    expect(tokens).toHaveLength(3);
+    expect(tokens[0]).toBe(tokens[2]);
+    expect(tokens[0]).not.toBe(tokens[1]);
+    expect(terms()).toHaveLength(2);
+    // 1 notification from ensureActiveProfile + 1 batch write (not 3 writes)
+    expect(notifications).toBeLessThanOrEqual(2);
+
+    notifications = 0;
+    const repeat = useUserContextStore.getState().ensureRedactTermsBatch([
+      { label: "Name", value: "Alice Example" },
+      { label: "Email", value: "alice@example.com" },
+    ]);
+    expect(repeat).toEqual([tokens[0], tokens[1]]);
+    expect(notifications).toBe(0); // zero state writes when all already exist
+
+    unsub();
+  });
 });
