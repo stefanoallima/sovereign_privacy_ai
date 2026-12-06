@@ -1,12 +1,12 @@
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useWizardStore } from "@/stores/wizard";
-import { Download, CheckCircle, Loader2, SkipForward, Lock, ShieldCheck } from "lucide-react";
+import { Download, CheckCircle, Loader2, SkipForward, Lock, ShieldCheck, AlertCircle } from "lucide-react";
 
 interface LocalModelStatus {
-  model_id: string;
-  downloaded: boolean;
-  size_bytes: number | null;
+  id: string;
+  is_downloaded: boolean;
+  size_bytes?: number | null;
 }
 
 export function WelcomeStep() {
@@ -15,15 +15,16 @@ export function WelcomeStep() {
   const [downloadProgress, setDownloadProgress] = useState(0);
   const [models, setModels] = useState<LocalModelStatus[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const targetModel = "qwen3-1.7b";
 
   const loadLocalModels = useCallback(async () => {
     try {
       const result = await invoke<LocalModelStatus[]>("list_local_models");
-      setModels(result);
-      const target = result.find((m) => m.model_id === targetModel);
-      if (target?.downloaded) {
+      setModels(Array.isArray(result) ? result : []);
+      const target = result?.find((m) => m.id === targetModel);
+      if (target?.is_downloaded) {
         updateChoices({ localModelDownloaded: true });
       }
     } catch {
@@ -40,9 +41,11 @@ export function WelcomeStep() {
   // Poll download progress
   useEffect(() => {
     if (!downloadingId) return;
+    let cancelled = false;
     const interval = setInterval(async () => {
       try {
         const progress = await invoke<number>("get_local_download_progress");
+        if (cancelled) return;
         setDownloadProgress(progress);
         if (progress >= 100) {
           setDownloadingId(null);
@@ -54,18 +57,22 @@ export function WelcomeStep() {
         /* ignore */
       }
     }, 1000);
-    return () => clearInterval(interval);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, [downloadingId, loadLocalModels, updateChoices]);
 
   const handleDownload = async () => {
+    setError(null);
     setDownloadingId(targetModel);
     setDownloadProgress(0);
     try {
       await invoke("download_local_model", { modelId: targetModel });
       updateChoices({ localModelDownloaded: true });
       await loadLocalModels();
-    } catch (error) {
-      console.error("Download failed:", error);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setDownloadingId(null);
       setDownloadProgress(0);
@@ -75,7 +82,7 @@ export function WelcomeStep() {
   // `models` can be null before loadLocalModels() resolves (and the E2E Tauri stub returns null
   // for the models command); calling .find on it crashed the whole app on startup ("crashed on
   // startup" boundary). Guard with optional chaining.
-  const isDownloaded = choices.localModelDownloaded || models?.find((m) => m.model_id === targetModel)?.downloaded;
+  const isDownloaded = choices.localModelDownloaded || models?.find((m) => m.id === targetModel)?.is_downloaded;
 
   return (
     <div className="flex flex-col items-center text-center max-w-lg mx-auto">
@@ -102,6 +109,16 @@ export function WelcomeStep() {
           Download a small AI model (~1.1 GB) to enable local AI features. This powers the wizard's commentary and offline chat.
         </p>
 
+        {error && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 text-left rounded-lg border border-[hsl(var(--status-danger-border))] bg-[hsl(var(--status-danger-bg))] p-3 mb-4 text-sm text-[hsl(var(--status-danger))]"
+          >
+            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+            <span>Download failed: {error}</span>
+          </div>
+        )}
+
         {isDownloaded ? (
           <div className="flex items-center justify-center gap-2 text-green-500 py-3">
             <CheckCircle className="h-5 w-5" />
@@ -122,6 +139,13 @@ export function WelcomeStep() {
             <p className="text-xs text-[hsl(var(--muted-foreground))]">
               {downloadProgress.toFixed(0)}% complete
             </p>
+            <button
+              type="button"
+              onClick={() => nextStep()}
+              className="w-full py-2.5 rounded-xl border border-[hsl(var(--border))] font-medium text-sm hover:bg-[hsl(var(--secondary))] transition-colors"
+            >
+              Continue — finish download in background
+            </button>
           </div>
         ) : (
           <button
@@ -130,7 +154,7 @@ export function WelcomeStep() {
             className="flex items-center justify-center gap-2 w-full py-3 rounded-xl bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] font-medium hover:opacity-90 transition-opacity disabled:opacity-50"
           >
             <Download className="h-4 w-4" />
-            Download Model (~1.1 GB)
+            {error ? "Retry Download (~1.1 GB)" : "Download Model (~1.1 GB)"}
           </button>
         )}
       </div>

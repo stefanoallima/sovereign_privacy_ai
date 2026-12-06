@@ -7,7 +7,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use directories::ProjectDirs;
 use std::fs::{self, File};
 use std::io::{Cursor, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use thiserror::Error;
 
@@ -145,7 +145,7 @@ impl WhisperStt {
         }
 
         let bytes = response.bytes().await?;
-        let whisper_dir = whisper_path.parent().unwrap();
+        let whisper_dir = whisper_extract_dir(whisper_path);
 
         // Extract ZIP
         let cursor = Cursor::new(bytes);
@@ -327,6 +327,22 @@ pub struct SttStatus {
     pub is_transcribing: bool,
 }
 
+/// Compute the target extraction directory for the prebuilt Whisper archive.
+/// Windows prebuilt archives already contain a top-level `Release/` folder,
+/// so when `whisper_path` points to `.../whisper/Release/whisper-cli.exe` we
+/// extract into `.../whisper` rather than `.../whisper/Release`.
+fn whisper_extract_dir_for(whisper_path: &Path, strip_release_dir: bool) -> &Path {
+    let parent = whisper_path.parent().unwrap_or(whisper_path);
+    if strip_release_dir && parent.file_name().and_then(|n| n.to_str()) == Some("Release") {
+        return parent.parent().unwrap_or(parent);
+    }
+    parent
+}
+
+fn whisper_extract_dir(whisper_path: &Path) -> &Path {
+    whisper_extract_dir_for(whisper_path, cfg!(target_os = "windows"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +353,20 @@ mod tests {
         assert_eq!(config.model_name, "ggml-base.en");
         assert_eq!(config.language, "en");
         assert!(!config.translate);
+    }
+
+    #[test]
+    fn test_whisper_extract_dir_avoids_double_release_on_windows() {
+        let win_path = Path::new("C:/Users/Test/AppData/whisper/Release/whisper-cli.exe");
+        assert_eq!(
+            whisper_extract_dir_for(win_path, true),
+            Path::new("C:/Users/Test/AppData/whisper")
+        );
+
+        let unix_path = Path::new("/Users/test/Library/whisper/whisper-cli");
+        assert_eq!(
+            whisper_extract_dir_for(unix_path, false),
+            Path::new("/Users/test/Library/whisper")
+        );
     }
 }

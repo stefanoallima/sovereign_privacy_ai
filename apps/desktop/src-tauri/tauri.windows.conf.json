@@ -1,3 +1,18 @@
 {
-  "bundle": {}
+  "bundle": {
+    "resources": {
+      "onnxruntime/onnxruntime.dll": "onnxruntime.dll",
+      "onnxruntime/onnxruntime_providers_shared.dll": "onnxruntime_providers_shared.dll",
+      "windows-redist/vcruntime140.dll": "vcruntime140.dll",
+      "windows-redist/vcruntime140_1.dll": "vcruntime140_1.dll",
+      "windows-redist/msvcp140.dll": "msvcp140.dll",
+      "windows-redist/msvcp140_1.dll": "msvcp140_1.dll",
+      "windows-redist/vcomp140.dll": "vcomp140.dll"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      }
+    }
+  }
 }

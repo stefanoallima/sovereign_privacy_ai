@@ -130,14 +130,9 @@ jobs:
           curl -fsSL "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.20.1/microsoft.ml.onnxruntime.1.20.1.nupkg" -o /tmp/ort.zip
           unzip -o -j /tmp/ort.zip "runtimes/${ORT_RID}/native/libonnxruntime.dylib" -d apps/desktop/src-tauri/onnxruntime
 
-      - name: Bundle ONNX Runtime (Windows)
+      - name: Stage Windows runtime DLLs (ONNX Runtime + MSVC CRT/OpenMP)
         if: matrix.platform == 'windows-latest'
-        run: |
-          New-Item -ItemType Directory -Force -Path "apps/desktop/src-tauri/onnxruntime"
-          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.20.1/microsoft.ml.onnxruntime.1.20.1.nupkg" -OutFile "$env:TEMP\ort.zip"
-          Expand-Archive -Force -Path "$env:TEMP\ort.zip" -DestinationPath "$env:TEMP\ort"
-          Copy-Item "$env:TEMP\ort\runtimes\win-x64\native\onnxruntime.dll" "apps/desktop/src-tauri/onnxruntime/"
-          Copy-Item "$env:TEMP\ort\runtimes\win-x64\native\onnxruntime_providers_shared.dll" "apps/desktop/src-tauri/onnxruntime/"
+        run: powershell -ExecutionPolicy Bypass -File scripts/stage-windows-runtime.ps1
 
       - name: Install frontend dependencies
         working-directory: apps/desktop
@@ -224,3 +219,30 @@ jobs:
           # The `--` separator is REQUIRED so `--features normattiva` reaches cargo
           # instead of being parsed by the tauri CLI (which has no such flag).
           args: --target ${{ matrix.target }} -- --features normattiva
+
+      - name: Verify Windows bundle resources
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $root = "$env:CARGO_TARGET_DIR\${{ matrix.target }}\release"
+          $exe = Get-ChildItem -Path "$root\bundle\nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $exe) { throw "Missing NSIS setup.exe under $root\bundle\nsis" }
+          Write-Host "NSIS installer: $($exe.FullName) ($($exe.Length) bytes)"
+          if ($exe.Length -lt 11MB) { throw "Installer too small ($($exe.Length) bytes) — runtime DLLs likely missing" }
+
+          $manifests = @(Get-ChildItem -Path $root -Recurse -Include "*.nsi", "*.wxs" | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n"
+          $required = @(
+            "onnxruntime.dll",
+            "onnxruntime_providers_shared.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "msvcp140.dll",
+            "msvcp140_1.dll",
+            "vcomp140.dll"
+          )
+          foreach ($dll in $required) {
+            if ($manifests -notmatch [regex]::Escape($dll)) {
+              throw "Bundled resource missing from Windows installer manifests: $dll"
+            }
+            Write-Host "  Verified in installer manifest: $dll"
+          }

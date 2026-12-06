@@ -30,8 +30,9 @@ desktop.ini
 
 # Project-specific
 tmpclaude-*
-# ONNX Runtime prebuilt binaries (downloaded by CI, not committed)
+# ONNX Runtime & MSVC redistributable prebuilt binaries (staged at build time, not committed)
 apps/desktop/src-tauri/onnxruntime/
+apps/desktop/src-tauri/windows-redist/
 _bmad*/
 .agent/
 .gemini/

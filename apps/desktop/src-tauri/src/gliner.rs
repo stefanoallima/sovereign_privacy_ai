@@ -275,7 +275,7 @@ impl GlinerBackend {
         self.download_progress.store(0, Ordering::Relaxed);
 
         let progress = self.download_progress.clone();
-        let total_files = model_info.files.len();
+        let mut completed_bytes: u64 = 0;
 
         for (i, file) in model_info.files.iter().enumerate() {
             let url = format!(
@@ -284,16 +284,18 @@ impl GlinerBackend {
             );
             let dest = model_dir.join(&file.local_name);
             let file_size = file.size_bytes;
+            let remaining_estimated_bytes: u64 = model_info.files[i + 1..]
+                .iter()
+                .map(|f| f.size_bytes)
+                .sum();
             let progress = progress.clone();
-            let base_pct = (i as f64 / total_files as f64 * 100.0) as u8;
-            let file_pct_range = (100.0 / total_files as f64) as u8;
 
             info!("Downloading {} from {}", file.local_name, url);
 
             let url_clone = url.clone();
             let dest_clone = dest.clone();
 
-            tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let result = tokio::task::spawn_blocking(move || -> Result<u64, String> {
                 let client = reqwest::blocking::Client::builder()
                     .timeout(std::time::Duration::from_secs(7200))
                     .build()
@@ -331,18 +333,38 @@ impl GlinerBackend {
                         .map_err(|e| format!("Write error: {}", e))?;
                     downloaded += n as u64;
 
-                    let file_pct =
-                        ((downloaded as f64 / total as f64) * file_pct_range as f64) as u8;
-                    progress.store((base_pct + file_pct).min(99), Ordering::Relaxed);
+                    let overall_total = (completed_bytes
+                        + total.max(downloaded)
+                        + remaining_estimated_bytes)
+                        .max(1);
+                    let overall_pct = (((completed_bytes + downloaded) as f64
+                        / overall_total as f64)
+                        * 99.0)
+                        .clamp(0.0, 99.0) as u8;
+                    progress.store(overall_pct, Ordering::Relaxed);
                 }
 
                 std::fs::rename(&temp_path, &dest_clone)
                     .map_err(|e| format!("Failed to rename temp file: {}", e))?;
 
-                Ok(())
+                Ok(downloaded)
             })
             .await
-            .map_err(|e| format!("Task join error: {}", e))??;
+            .map_err(|e| format!("Task join error: {}", e));
+
+            match result {
+                Ok(Ok(file_bytes)) => {
+                    completed_bytes += file_bytes;
+                }
+                Ok(Err(e)) => {
+                    self.download_progress.store(0, Ordering::Relaxed);
+                    return Err(e);
+                }
+                Err(e) => {
+                    self.download_progress.store(0, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
         }
 
         self.download_progress.store(100, Ordering::Relaxed);

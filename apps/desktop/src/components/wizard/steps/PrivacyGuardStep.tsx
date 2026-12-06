@@ -116,8 +116,12 @@ export function PrivacyGuardStep() {
     setProgress(0);
     try {
       await invoke("download_gliner_model", { modelId: selectedTierId });
+      setProgress(100);
+      setDownloading(false);
+      setDownloadedId(selectedTierId);
+      await loadModels();
     } catch (e) {
-      setError(String(e));
+      setError(e instanceof Error ? e.message : String(e));
       setDownloading(false);
     }
   };
@@ -129,6 +133,12 @@ export function PrivacyGuardStep() {
     } else {
       updateChoices({ glinerModelId: null, glinerEnabled: false });
     }
+    nextStep();
+  };
+
+  const handleContinueInBackground = () => {
+    updateChoices({ glinerModelId: selectedTierId, glinerEnabled: true });
+    updateSettings({ glinerEnabled: true, glinerModelId: selectedTierId });
     nextStep();
   };
 
@@ -323,7 +333,7 @@ export function PrivacyGuardStep() {
 
         {downloading && !downloadedId && (
           <button
-            onClick={handleContinue}
+            onClick={handleContinueInBackground}
             className="w-full py-3 rounded-xl border border-[hsl(var(--border))] font-medium text-sm hover:bg-[hsl(var(--secondary))] transition-colors flex items-center justify-center gap-2"
           >
             Continue — finish download in background

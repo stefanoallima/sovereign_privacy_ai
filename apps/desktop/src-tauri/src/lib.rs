@@ -462,18 +462,29 @@ pub fn run() {
         .setup(|app| {
             // Point ort to the bundled ONNX Runtime so GLiNER works on user machines
             // that don't have onnxruntime installed system-wide.
-            if let Ok(resource_dir) = app.path().resource_dir() {
-                #[cfg(target_os = "macos")]
-                let ort_lib = resource_dir.join("libonnxruntime.dylib");
-                #[cfg(target_os = "windows")]
-                let ort_lib = resource_dir.join("onnxruntime.dll");
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                let ort_lib = resource_dir.join("libonnxruntime.so");
+            #[cfg(target_os = "macos")]
+            let ort_filename = "libonnxruntime.dylib";
+            #[cfg(target_os = "windows")]
+            let ort_filename = "onnxruntime.dll";
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let ort_filename = "libonnxruntime.so";
 
-                if ort_lib.exists() {
-                    std::env::set_var("ORT_DYLIB_PATH", &ort_lib);
-                    eprintln!("[startup] ONNX Runtime: {}", ort_lib.display());
-                }
+            let ort_lib = app
+                .path()
+                .resource_dir()
+                .ok()
+                .map(|dir| dir.join(ort_filename))
+                .filter(|p| p.exists())
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.join(ort_filename)))
+                        .filter(|p| p.exists())
+                });
+
+            if let Some(ort_lib) = ort_lib {
+                std::env::set_var("ORT_DYLIB_PATH", &ort_lib);
+                eprintln!("[startup] ONNX Runtime: {}", ort_lib.display());
             }
 
             // Set up system tray

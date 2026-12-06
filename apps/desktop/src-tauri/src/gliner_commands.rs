@@ -24,8 +24,10 @@ pub async fn download_gliner_model(
     state: State<'_, GlinerState>,
     model_id: String,
 ) -> Result<(), String> {
-    let guard = state.0.lock().await;
-    let backend = guard.as_ref().ok_or(UNAVAILABLE)?;
+    let backend = {
+        let guard = state.0.lock().await;
+        guard.as_ref().ok_or(UNAVAILABLE)?.clone()
+    };
     info!("Starting download of GLiNER model: {}", model_id);
     backend.download_model(&model_id).await
 }
@@ -46,8 +48,10 @@ pub async fn delete_gliner_model(
     state: State<'_, GlinerState>,
     model_id: String,
 ) -> Result<(), String> {
-    let guard = state.0.lock().await;
-    let backend = guard.as_ref().ok_or(UNAVAILABLE)?;
+    let backend = {
+        let guard = state.0.lock().await;
+        guard.as_ref().ok_or(UNAVAILABLE)?.clone()
+    };
     info!("Deleting GLiNER model: {}", model_id);
     backend.delete_model(&model_id)
 }
@@ -71,8 +75,10 @@ pub async fn detect_pii_with_gliner(
     enabled_labels: Option<Vec<String>>,
     use_cache: Option<bool>,
 ) -> Result<Vec<DetectedEntity>, String> {
-    let guard = state.0.lock().await;
-    let backend = guard.as_ref().ok_or(UNAVAILABLE)?;
+    let backend = {
+        let guard = state.0.lock().await;
+        guard.as_ref().ok_or(UNAVAILABLE)?.clone()
+    };
     info!("Detecting PII with GLiNER (text length: {} chars)", text.len());
     backend
         .detect_pii(
