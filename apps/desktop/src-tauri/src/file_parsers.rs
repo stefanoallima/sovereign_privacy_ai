@@ -459,20 +459,20 @@ mod tests {
         let jaaropgaaf_text = "Dit is een Jaaropgaaf voor belastingjaar 2024";
         assert_eq!(
             detect_document_type(jaaropgaaf_text),
-            Some("Jaaropgaaf".to_string())
+            Some("Tax: Jaaropgaaf".to_string())
         );
 
         let woz_text = "WOZ-beschikking waarde van het object";
         assert_eq!(
             detect_document_type(woz_text),
-            Some("WOZ-beschikking".to_string())
+            Some("Tax: WOZ-beschikking".to_string())
         );
     }
 
     #[test]
     fn test_text_extraction_filtering() {
-        let text = extract_text_from_pdf_bytes(b"Hello World PDF Test")
+        let text = extract_text_from_pdf_bytes(b"BT (Hello World PDF Test) Tj ET")
             .unwrap_or_default();
-        assert!(!text.is_empty());
+        assert!(text.contains("Hello World PDF Test"));
     }
 }

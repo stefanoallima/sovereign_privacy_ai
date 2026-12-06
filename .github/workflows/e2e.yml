@@ -60,10 +60,10 @@ jobs:
       - name: Bundle ONNX Runtime (required by tauri bundle resources)
         run: |
           New-Item -ItemType Directory -Force -Path "apps/desktop/src-tauri/onnxruntime"
-          Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-x64-1.20.1.zip" -OutFile "$env:TEMP\ort.zip"
-          Expand-Archive -Path "$env:TEMP\ort.zip" -DestinationPath "$env:TEMP\ort"
-          Copy-Item "$env:TEMP\ort\onnxruntime-win-x64-1.20.1\lib\onnxruntime.dll" "apps/desktop/src-tauri/onnxruntime/"
-          Copy-Item "$env:TEMP\ort\onnxruntime-win-x64-1.20.1\lib\onnxruntime_providers_shared.dll" "apps/desktop/src-tauri/onnxruntime/"
+          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.20.1/microsoft.ml.onnxruntime.1.20.1.nupkg" -OutFile "$env:TEMP\ort.zip"
+          Expand-Archive -Force -Path "$env:TEMP\ort.zip" -DestinationPath "$env:TEMP\ort"
+          Copy-Item "$env:TEMP\ort\runtimes\win-x64\native\onnxruntime.dll" "apps/desktop/src-tauri/onnxruntime/"
+          Copy-Item "$env:TEMP\ort\runtimes\win-x64\native\onnxruntime_providers_shared.dll" "apps/desktop/src-tauri/onnxruntime/"
 
       # --no-bundle: e2e only needs the app binary for Playwright, not signed
       # MSI/NSIS installers. Bundling also tries to sign updater artifacts

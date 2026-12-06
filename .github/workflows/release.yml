@@ -105,25 +105,21 @@ jobs:
         run: |
           mkdir -p apps/desktop/src-tauri/onnxruntime
           if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" ]]; then
-            ORT_ARCH="arm64"
+            ORT_RID="osx-arm64"
           else
-            ORT_ARCH="x86_64"
+            ORT_RID="osx-x64"
           fi
-          ORT_NAME="onnxruntime-osx-${ORT_ARCH}-1.20.1"
-          curl -L "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/${ORT_NAME}.tgz" -o /tmp/ort.tgz
-          tar -xzf /tmp/ort.tgz -C /tmp/
-          # Copy the versioned dylib, rename to unversioned so ORT_DYLIB_PATH is stable
-          cp "/tmp/${ORT_NAME}/lib/libonnxruntime.1.20.1.dylib" \
-             apps/desktop/src-tauri/onnxruntime/libonnxruntime.dylib
+          curl -fsSL "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.20.1/microsoft.ml.onnxruntime.1.20.1.nupkg" -o /tmp/ort.zip
+          unzip -o -j /tmp/ort.zip "runtimes/${ORT_RID}/native/libonnxruntime.dylib" -d apps/desktop/src-tauri/onnxruntime
 
       - name: Bundle ONNX Runtime (Windows)
         if: matrix.platform == 'windows-latest'
         run: |
           New-Item -ItemType Directory -Force -Path "apps/desktop/src-tauri/onnxruntime"
-          Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-x64-1.20.1.zip" -OutFile "$env:TEMP\ort.zip"
-          Expand-Archive -Path "$env:TEMP\ort.zip" -DestinationPath "$env:TEMP\ort"
-          Copy-Item "$env:TEMP\ort\onnxruntime-win-x64-1.20.1\lib\onnxruntime.dll" "apps/desktop/src-tauri/onnxruntime/"
-          Copy-Item "$env:TEMP\ort\onnxruntime-win-x64-1.20.1\lib\onnxruntime_providers_shared.dll" "apps/desktop/src-tauri/onnxruntime/"
+          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.20.1/microsoft.ml.onnxruntime.1.20.1.nupkg" -OutFile "$env:TEMP\ort.zip"
+          Expand-Archive -Force -Path "$env:TEMP\ort.zip" -DestinationPath "$env:TEMP\ort"
+          Copy-Item "$env:TEMP\ort\runtimes\win-x64\native\onnxruntime.dll" "apps/desktop/src-tauri/onnxruntime/"
+          Copy-Item "$env:TEMP\ort\runtimes\win-x64\native\onnxruntime_providers_shared.dll" "apps/desktop/src-tauri/onnxruntime/"
 
       - name: Install frontend dependencies
         working-directory: apps/desktop
