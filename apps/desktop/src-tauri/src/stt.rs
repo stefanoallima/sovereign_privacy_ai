@@ -211,6 +211,14 @@ pub fn transcribe(paths: &Paths, audio_base64: &str) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+        // whisper.cpp needs the Visual C++ runtime. Not every PC has it, but a copy
+        // is installed next to this app.
+        if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+            let mut path = dir.as_os_str().to_owned();
+            path.push(";");
+            path.push(std::env::var_os("PATH").unwrap_or_default());
+            cmd.env("PATH", path);
+        }
     }
     let output = cmd
         .output()
