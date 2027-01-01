@@ -75,6 +75,9 @@ regex = "1"
 # STT dependencies
 base64 = "0.22"
 hound = "3.5"
+libloading = "0.8"
+flate2 = "1"
+tar = "0.4"
 
 # Local LLM inference (embedded llama.cpp)
 # Pinned commit: the first with Qwen4 support. Go back to crates.io from 0.1.163.

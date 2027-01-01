@@ -1,17 +1,20 @@
-//! Local speech-to-text with whisper.cpp.
+//! Local speech-to-text with Parakeet Ultra, run by transcribe.cpp.
 //!
 //! The engine and model are downloaded once, when the user asks for it, and
-//! checked against pinned SHA-256 hashes. Audio is transcribed on this machine
-//! and deleted straight after; neither audio nor text is ever logged.
+//! checked against pinned SHA-256 hashes. A copy of the model that another app
+//! (such as Handy) put in the Hugging Face cache is used as is. Audio is
+//! transcribed in memory on this machine; neither audio nor text is ever logged.
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use directories::ProjectDirs;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use directories::{BaseDirs, ProjectDirs};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 
 struct Download {
     url: &'static str,
@@ -19,54 +22,79 @@ struct Download {
     bytes: u64,
 }
 
-/// whisper.cpp publishes no command-line build for macOS, so this is Windows only.
 const ENGINE: Download = Download {
-    url: "https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip",
-    sha256: "49dcc16de826f20bd53d44f947a1ae49dfa81f86cad67a64d80820cb192d674a",
-    bytes: 8_194_445,
+    url: "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe-native-0.6.0-windows-x86_64-cpu-vulkan.tar.gz",
+    sha256: "d30604227513b5b6545544940806379b5d4e2349efd47265d4db6611cdab453f",
+    bytes: 18_044_508,
 };
 
-/// Multilingual. On a 6-core laptop CPU, 8 s of speech takes about 4 s. The next
-/// size up (small) makes fewer mistakes outside English but takes about 12 s.
+/// 25 European languages, detected automatically.
 const MODEL: Download = Download {
-    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
-    sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
-    bytes: 59_707_625,
+    url: "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/39eeb55181f0d354fd934f06e92fd8d5037fed8e/parakeet-ultra-Q8_0.gguf",
+    sha256: "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59",
+    bytes: 740_363_168,
 };
 
-const SAMPLE_RATE: usize = 16_000;
-/// Peak level (of 32767) below which a recording counts as silence. Whisper
-/// invents words such as "you" when given silence.
+const SAMPLE_RATE: u32 = 16_000;
+/// Peak level (of 32767) below which a recording counts as silence.
 const SILENCE_PEAK: u16 = 300;
 
+/// Only the Windows build of the engine has been tried.
 pub const SUPPORTED: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));
-pub const DOWNLOAD_BYTES: u64 = ENGINE.bytes + MODEL.bytes;
 
 pub struct Paths {
     engine_dir: PathBuf,
     model: PathBuf,
+    /// Where the Hugging Face cache would hold the same file.
+    shared_model: Option<PathBuf>,
+}
+
+/// Cached files are named after their SHA-256, so the name identifies the model.
+fn hugging_face_copy() -> Option<PathBuf> {
+    let hub = std::env::var_os("HF_HUB_CACHE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HF_HOME").map(|h| PathBuf::from(h).join("hub")))
+        .or_else(|| Some(BaseDirs::new()?.home_dir().join(".cache/huggingface/hub")))?;
+    Some(
+        hub.join("models--handy-computer--parakeet-ultra-gguf")
+            .join("blobs")
+            .join(MODEL.sha256),
+    )
 }
 
 impl Paths {
     pub fn new() -> Result<Self, String> {
         let dirs = ProjectDirs::from("com", "private-assistant", "PrivateAssistant")
             .ok_or("Could not find the app data folder")?;
-        Ok(Self::in_dir(dirs.data_dir()))
+        Ok(Self::in_dir(dirs.data_dir(), hugging_face_copy()))
     }
 
-    fn in_dir(data: &Path) -> Self {
+    fn in_dir(data: &Path, shared_model: Option<PathBuf>) -> Self {
+        let dir = data.join("dictation");
         Self {
-            engine_dir: data.join("whisper").join("v1.9.2"),
-            model: data.join("whisper-models").join("ggml-base-q5_1.bin"),
+            engine_dir: dir.join("transcribe-0.6.0"),
+            model: dir.join("parakeet-ultra-Q8_0.gguf"),
+            shared_model,
         }
     }
 
-    fn cli(&self) -> PathBuf {
-        self.engine_dir.join("whisper-cli.exe")
+    fn library(&self) -> PathBuf {
+        self.engine_dir.join("transcribe.dll")
     }
 
-    pub fn installed(&self) -> bool {
-        self.cli().exists() && self.model.exists()
+    fn model(&self) -> Option<&Path> {
+        [Some(&self.model), self.shared_model.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|p| p.metadata().is_ok_and(|m| m.len() == MODEL.bytes))
+            .map(PathBuf::as_path)
+    }
+
+    /// What still has to be downloaded. Zero when dictation is ready.
+    pub fn missing_bytes(&self) -> u64 {
+        let engine = if self.library().exists() { 0 } else { ENGINE.bytes };
+        let model = if self.model().is_some() { 0 } else { MODEL.bytes };
+        engine + model
     }
 }
 
@@ -100,23 +128,22 @@ async fn fetch(
     Ok(())
 }
 
-/// Unpack only what is needed: the command-line tool and its libraries.
-fn extract_engine(zip_path: &Path, dest: &Path) -> Result<(), String> {
-    let file = File::open(zip_path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+/// Unpack the libraries, without the large GPU one: on the CPU dictation is
+/// already faster than speech, and preparing the GPU can take a minute.
+fn extract_engine(archive: &Path, dest: &Path) -> Result<(), String> {
+    let file = File::open(archive).map_err(|e| e.to_string())?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
     let parent = dest.parent().ok_or("Bad install path")?;
     let staging = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+    for entry in archive.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
         // Keep only the file name, so an entry can't be written elsewhere.
-        let Some(name) = entry
-            .enclosed_name()
-            .and_then(|p| p.file_name().map(|n| n.to_owned()))
-        else {
+        let path = entry.path().map_err(|e| e.to_string())?;
+        let Some(name) = path.file_name().map(|n| n.to_owned()) else {
             continue;
         };
         let lower = name.to_string_lossy().to_lowercase();
-        if lower == "whisper-cli.exe" || lower.ends_with(".dll") {
+        if lower.ends_with(".dll") && !lower.contains("vulkan") {
             let mut out = File::create(staging.path().join(&name)).map_err(|e| e.to_string())?;
             std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
         }
@@ -127,26 +154,24 @@ fn extract_engine(zip_path: &Path, dest: &Path) -> Result<(), String> {
     fs::rename(staging.keep(), dest).map_err(|e| e.to_string())
 }
 
-/// Install whatever is missing. `progress` gets the total bytes done so far.
+/// Install whatever is missing. `progress` gets the bytes downloaded so far.
 pub async fn install(paths: &Paths, progress: impl Fn(u64)) -> Result<(), String> {
     if !SUPPORTED {
         return Err("Dictation is only available on Windows for now.".into());
     }
     let mut done = 0;
-    if paths.cli().exists() {
-        done += ENGINE.bytes;
-    } else {
-        let zip = paths.engine_dir.with_extension("zip");
-        fetch(&ENGINE, &zip, |n| {
+    if !paths.library().exists() {
+        let archive = paths.engine_dir.with_extension("tar.gz");
+        fetch(&ENGINE, &archive, |n| {
             done += n;
             progress(done);
         })
         .await?;
-        let result = extract_engine(&zip, &paths.engine_dir);
-        let _ = fs::remove_file(&zip);
+        let result = extract_engine(&archive, &paths.engine_dir);
+        let _ = fs::remove_file(&archive);
         result?;
     }
-    if !paths.model.exists() {
+    if paths.model().is_none() {
         fetch(&MODEL, &paths.model, |n| {
             done += n;
             progress(done);
@@ -156,80 +181,144 @@ pub async fn install(paths: &Paths, progress: impl Fn(u64)) -> Result<(), String
     Ok(())
 }
 
-/// Length in seconds and peak level of a 16-bit WAV.
-fn measure(wav: &[u8]) -> Result<(f32, u16), String> {
+/// Samples of a 16 kHz mono WAV, or none if it is too short or silent.
+fn read_speech(wav: &[u8]) -> Result<Vec<f32>, String> {
     let reader =
         hound::WavReader::new(std::io::Cursor::new(wav)).map_err(|_| "Invalid recording")?;
-    let rate = reader.spec().sample_rate as f32;
-    let (mut count, mut peak) = (0usize, 0u16);
-    for s in reader.into_samples::<i16>() {
-        peak = peak.max(s.map_err(|_| "Invalid recording")?.unsigned_abs());
-        count += 1;
+    let spec = reader.spec();
+    if spec.sample_rate != SAMPLE_RATE || spec.channels != 1 {
+        return Err("Unsupported recording format".into());
     }
-    Ok((count as f32 / rate, peak))
+    let samples = reader
+        .into_samples::<i16>()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "Invalid recording")?;
+    let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    if peak < SILENCE_PEAK || samples.len() < SAMPLE_RATE as usize * 3 / 10 {
+        return Ok(Vec::new());
+    }
+    Ok(samples.iter().map(|&s| f32::from(s) / 32768.0).collect())
 }
 
-/// Whisper always processes a 30 s window (1500 steps, 50 per second). Shrinking
-/// it to the recording, with some margin, makes short dictation 2-3x faster.
-fn audio_context(seconds: f32) -> usize {
-    let steps = (seconds * 50.0).ceil() as usize + 128;
-    steps.div_ceil(64).saturating_mul(64).clamp(384, 1500)
+/// The parts of transcribe.h (v0.6.0) used here. Parameter structs are always
+/// passed as NULL, which means the defaults.
+struct Engine {
+    status_text: unsafe extern "C" fn(c_int) -> *const c_char,
+    load_model: unsafe extern "C" fn(*const c_char, *const c_void, *mut *mut c_void) -> c_int,
+    free_model: unsafe extern "C" fn(*mut c_void),
+    open_session: unsafe extern "C" fn(*mut c_void, *const c_void, *mut *mut c_void) -> c_int,
+    free_session: unsafe extern "C" fn(*mut c_void),
+    run: unsafe extern "C" fn(*mut c_void, *const f32, c_int, *const c_void) -> c_int,
+    text: unsafe extern "C" fn(*const c_void) -> *const c_char,
+    _library: libloading::Library,
+}
+
+/// Loaded once: the library can't be initialised twice. The lock also makes sure
+/// that only one transcription runs at a time.
+static LOADED: Mutex<Option<Engine>> = Mutex::new(None);
+
+impl Engine {
+    #[cfg(target_os = "windows")]
+    fn load(paths: &Paths) -> Result<Self, String> {
+        use libloading::os::windows::{
+            Library, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        };
+        let failed = |e: libloading::Error| format!("Could not start dictation: {e}");
+        // Look next to the library and next to this app, where a copy of the
+        // Visual C++ runtime is installed for PCs that lack it.
+        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        // SAFETY: the archive was verified on download, and the signatures below
+        // match the header of this exact version.
+        unsafe {
+            let library: libloading::Library =
+                Library::load_with_flags(paths.library(), flags).map_err(failed)?.into();
+            let init: unsafe extern "C" fn(*const c_char) -> c_int =
+                *library.get(b"transcribe_init_backends\0").map_err(failed)?;
+            let engine = Self {
+                status_text: *library.get(b"transcribe_status_string\0").map_err(failed)?,
+                load_model: *library.get(b"transcribe_model_load_file\0").map_err(failed)?,
+                free_model: *library.get(b"transcribe_model_free\0").map_err(failed)?,
+                open_session: *library.get(b"transcribe_session_init\0").map_err(failed)?,
+                free_session: *library.get(b"transcribe_session_free\0").map_err(failed)?,
+                run: *library.get(b"transcribe_run\0").map_err(failed)?,
+                text: *library.get(b"transcribe_full_text\0").map_err(failed)?,
+                _library: library,
+            };
+            engine.check(init(c_path(&paths.engine_dir)?.as_ptr()))?;
+            Ok(engine)
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn load(_: &Paths) -> Result<Self, String> {
+        Err("Dictation is only available on Windows for now.".into())
+    }
+
+    fn check(&self, status: c_int) -> Result<(), String> {
+        if status == 0 {
+            return Ok(());
+        }
+        // SAFETY: returns a static string for every value.
+        let reason = unsafe { CStr::from_ptr((self.status_text)(status)) };
+        Err(format!("Dictation failed: {}", reason.to_string_lossy()))
+    }
+
+    /// The model is loaded for each recording, which takes about a second, so it
+    /// doesn't hold 700 MB of memory in between.
+    fn transcribe(&self, model_path: &Path, samples: &[f32]) -> Result<String, String> {
+        /// Calls the matching free function, also on errors.
+        struct Handle(*mut c_void, unsafe extern "C" fn(*mut c_void));
+        impl Drop for Handle {
+            fn drop(&mut self) {
+                // SAFETY: created by the library and freed once. NULL is allowed.
+                unsafe { (self.1)(self.0) }
+            }
+        }
+        let path = c_path(model_path)?;
+        let count = c_int::try_from(samples.len()).map_err(|_| "The recording is too long")?;
+        // SAFETY: pointers are valid for each call, the session is dropped before
+        // its model, and the text is copied before the session is freed.
+        unsafe {
+            let mut model = Handle(null_mut(), self.free_model);
+            self.check((self.load_model)(path.as_ptr(), null(), &mut model.0))?;
+            let mut session = Handle(null_mut(), self.free_session);
+            self.check((self.open_session)(model.0, null(), &mut session.0))?;
+            self.check((self.run)(session.0, samples.as_ptr(), count, null()))?;
+            let text = (self.text)(session.0);
+            if text.is_null() {
+                return Ok(String::new());
+            }
+            Ok(CStr::from_ptr(text).to_string_lossy().trim().to_owned())
+        }
+    }
+}
+
+fn c_path(path: &Path) -> Result<CString, String> {
+    let text = path.to_str().ok_or("Unsupported folder name")?;
+    CString::new(text).map_err(|e| e.to_string())
 }
 
 /// Transcribe a base64 WAV. Blocking. Empty if nothing was said.
 pub fn transcribe(paths: &Paths, audio_base64: &str) -> Result<String, String> {
-    if !paths.installed() {
-        return Err("Dictation is not installed yet.".into());
-    }
+    let model = match paths.model() {
+        Some(model) if paths.library().exists() => model,
+        _ => return Err("Dictation is not installed yet.".into()),
+    };
     let wav = BASE64
         .decode(audio_base64)
         .map_err(|_| "Invalid recording")?;
-    let (seconds, peak) = measure(&wav)?;
-    if peak < SILENCE_PEAK || seconds < 0.3 {
+    let samples = read_speech(&wav)?;
+    if samples.is_empty() {
         return Ok(String::new());
     }
-
-    // Deleted when `dir` goes out of scope, also on error.
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let input = dir.path().join("speech.wav");
-    fs::write(&input, &wav).map_err(|e| e.to_string())?;
-
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get() / 2)
-        .clamp(2, 8);
-    let mut cmd = Command::new(paths.cli());
-    cmd.arg("-m")
-        .arg(&paths.model)
-        .arg("-f")
-        .arg(&input)
-        .args(["-l", "auto", "-nt", "-np", "-sns", "-bs", "1", "-bo", "1"])
-        .args(["-t", &threads.to_string()])
-        .args(["-ac", &audio_context(seconds).to_string()])
-        .stdin(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        // whisper.cpp needs the Visual C++ runtime. Not every PC has it, but a copy
-        // is installed next to this app.
-        if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
-            let mut path = dir.as_os_str().to_owned();
-            path.push(";");
-            path.push(std::env::var_os("PATH").unwrap_or_default());
-            cmd.env("PATH", path);
-        }
+    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    if loaded.is_none() {
+        *loaded = Some(Engine::load(paths)?);
     }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Could not start dictation: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("Dictation failed ({})", output.status));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" "))
+    loaded
+        .as_ref()
+        .ok_or("Could not start dictation")?
+        .transcribe(model, &samples)
 }
 
 #[cfg(test)]
@@ -240,7 +329,7 @@ mod tests {
         let mut buf = std::io::Cursor::new(Vec::new());
         let spec = hound::WavSpec {
             channels: 1,
-            sample_rate: SAMPLE_RATE as u32,
+            sample_rate: SAMPLE_RATE,
             bits_per_sample: 16,
             sample_format: hound::SampleFormat::Int,
         };
@@ -251,72 +340,90 @@ mod tests {
     }
 
     #[test]
-    fn measures_length_and_peak() {
-        let mut samples = vec![0i16; SAMPLE_RATE * 2];
-        samples[5] = -1200;
-        assert_eq!(measure(&wav(&samples)).unwrap(), (2.0, 1200));
-        assert!(measure(b"not a wav").is_err());
+    fn reads_speech_but_not_silence() {
+        let mut samples = vec![0i16; SAMPLE_RATE as usize];
+        assert!(read_speech(&wav(&samples)).unwrap().is_empty());
+        samples[5] = -16384;
+        let speech = read_speech(&wav(&samples)).unwrap();
+        assert_eq!((speech.len(), speech[5]), (samples.len(), -0.5));
+        assert!(read_speech(&wav(&samples[..1000])).unwrap().is_empty());
+        assert!(read_speech(b"not a wav").is_err());
     }
 
     #[test]
-    fn audio_context_fits_the_recording() {
-        assert_eq!(audio_context(1.0), 384);
-        assert_eq!(audio_context(8.0), 576);
-        assert_eq!(audio_context(29.0), 1500);
-        assert_eq!(audio_context(300.0), 1500);
+    fn uses_a_model_another_app_already_downloaded() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("shared");
+        let paths = Paths::in_dir(root.path(), Some(shared.clone()));
+        assert_eq!(paths.missing_bytes(), ENGINE.bytes + MODEL.bytes);
+
+        let file = File::create(&shared).unwrap();
+        file.set_len(1000).unwrap(); // an unfinished download
+        assert_eq!(paths.model(), None);
+        file.set_len(MODEL.bytes).unwrap();
+        assert_eq!(paths.model(), Some(shared.as_path()));
+        assert_eq!(paths.missing_bytes(), ENGINE.bytes);
     }
 
     #[test]
     fn extracts_only_needed_files_inside_the_target() {
         let root = tempfile::tempdir().unwrap();
-        let zip_path = root.path().join("e.zip");
-        let mut z = zip::ZipWriter::new(File::create(&zip_path).unwrap());
-        let opts = zip::write::SimpleFileOptions::default();
-        for name in [
-            "Release/whisper-cli.exe",
-            "Release/whisper.dll",
-            "Release/server.exe",
-            "../evil.dll",
-        ] {
-            z.start_file(name, opts).unwrap();
-            z.write_all(b"x").unwrap();
+        let archive = root.path().join("e.tar.gz");
+        let gz = flate2::write::GzEncoder::new(
+            File::create(&archive).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let mut tar = tar::Builder::new(gz);
+        for name in ["a/transcribe.dll", "a/ggml-vulkan.dll", "a/contract.json", "xx/evil.dll"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_path(name).unwrap();
+            if name.starts_with("xx") {
+                // The crate refuses to write "..", so put it in by hand.
+                header.as_mut_bytes()[..2].copy_from_slice(b"..");
+            }
+            header.set_cksum();
+            tar.append(&header, &b"x"[..]).unwrap();
         }
-        z.finish().unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
         let dest = root.path().join("v1");
-        extract_engine(&zip_path, &dest).unwrap();
+        extract_engine(&archive, &dest).unwrap();
         let mut names: Vec<_> = fs::read_dir(&dest)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
-        assert_eq!(names, ["whisper-cli.exe", "whisper.dll"]);
+        assert_eq!(names, ["evil.dll", "transcribe.dll"]);
         assert!(!root.path().join("evil.dll").exists());
     }
 
-    /// Downloads about 68 MB. Set STT_TEST_WAV_DIR to a folder with en-US.wav and
-    /// it-IT.wav, 16 kHz mono recordings that mention "contract"/"proprietario".
+    /// Downloads the engine (18 MB), and the model (740 MB) unless the Hugging Face
+    /// cache has it. Set STT_TEST_WAV_DIR to a folder with en-US.wav and it-IT.wav,
+    /// 16 kHz mono recordings that mention "contract" and "l'affitto".
     #[tokio::test]
     #[ignore]
     async fn installs_and_transcribes_for_real() {
         let wavs = PathBuf::from(std::env::var("STT_TEST_WAV_DIR").unwrap());
-        let root = tempfile::tempdir().unwrap();
-        let paths = Paths::in_dir(root.path());
-        assert!(!paths.installed());
+        // Kept afterwards: Windows can't delete a library that is in use.
+        let root = tempfile::tempdir().unwrap().keep();
+        let paths = Paths::in_dir(&root, hugging_face_copy());
+        let missing = paths.missing_bytes();
+        assert!(missing >= ENGINE.bytes);
         let last = std::sync::atomic::AtomicU64::new(0);
         install(&paths, |n| last.store(n, std::sync::atomic::Ordering::Relaxed))
             .await
             .unwrap();
-        assert!(paths.installed());
-        assert_eq!(last.into_inner(), DOWNLOAD_BYTES);
+        assert_eq!(last.into_inner(), missing);
+        assert_eq!(paths.missing_bytes(), 0);
 
-        for (file, word) in [("en-US.wav", "contract"), ("it-IT.wav", "proprietario")] {
+        for (file, word) in [("en-US.wav", "contract"), ("it-IT.wav", "l'affitto")] {
             let audio = BASE64.encode(fs::read(wavs.join(file)).unwrap());
             let start = std::time::Instant::now();
             let text = transcribe(&paths, &audio).unwrap();
             println!("{file}: {:?} {text}", start.elapsed());
             assert!(text.to_lowercase().contains(word), "{text}");
         }
-        let silence = BASE64.encode(wav(&vec![0; SAMPLE_RATE * 2]));
+        let silence = BASE64.encode(wav(&vec![0; SAMPLE_RATE as usize * 2]));
         assert_eq!(transcribe(&paths, &silence).unwrap(), "");
     }
 }

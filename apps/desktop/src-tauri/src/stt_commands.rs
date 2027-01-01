@@ -17,20 +17,23 @@ pub struct SttStatus {
 
 #[tauri::command]
 pub fn stt_get_status() -> Result<SttStatus, String> {
+    let download_bytes = stt::Paths::new()?.missing_bytes();
     Ok(SttStatus {
         supported: stt::SUPPORTED,
-        installed: stt::SUPPORTED && stt::Paths::new()?.installed(),
-        download_bytes: stt::DOWNLOAD_BYTES,
+        installed: stt::SUPPORTED && download_bytes == 0,
+        download_bytes,
     })
 }
 
-/// Download the engine and model. Call only after the user agreed to it.
+/// Download what is missing of the engine and model. Call only after the user agreed to it.
 #[tauri::command]
 pub async fn stt_install(on_progress: Channel<u64>) -> Result<(), String> {
     let _guard = INSTALLING.lock().await;
     let last_percent = std::sync::atomic::AtomicU64::new(u64::MAX);
-    stt::install(&stt::Paths::new()?, |done| {
-        let percent = done * 100 / stt::DOWNLOAD_BYTES;
+    let paths = stt::Paths::new()?;
+    let total = paths.missing_bytes().max(1);
+    stt::install(&paths, |done| {
+        let percent = done * 100 / total;
         if last_percent.swap(percent, std::sync::atomic::Ordering::Relaxed) != percent {
             let _ = on_progress.send(percent);
         }
