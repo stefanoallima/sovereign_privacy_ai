@@ -178,6 +178,39 @@ const PII_LABELS: &[&str] = &[
     "medical condition",
 ];
 
+/// GLiNER silently ignores everything past 512 words, so longer text has to be
+/// fed to it in pieces. 300 leaves headroom for words that split into subwords.
+const MODEL_WINDOW_WORDS: usize = 300;
+const MODEL_OVERLAP_WORDS: usize = 30;
+
+/// Split `text` into overlapping windows of at most `max_words` model words,
+/// returned with their byte offset. Uses the model's own definition of a word.
+fn word_windows(text: &str, max_words: usize, overlap: usize) -> Vec<(usize, &str)> {
+    static WORD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let word = WORD.get_or_init(|| regex::Regex::new(r"\w+(?:[-_]\w+)*|\S").expect("static pattern"));
+    let words: Vec<(usize, usize)> = word.find_iter(text).map(|m| (m.start(), m.end())).collect();
+    let mut out = Vec::new();
+    let mut first = 0;
+    while first < words.len() {
+        let last = (first + max_words).min(words.len());
+        out.push((words[first].0, &text[words[first].0..words[last - 1].1]));
+        if last == words.len() {
+            break;
+        }
+        first = last - overlap;
+    }
+    out
+}
+
+/// JavaScript indexes strings in UTF-16 units; positions here are UTF-8 bytes.
+pub fn to_utf16_positions(text: &str, mut entities: Vec<DetectedEntity>) -> Vec<DetectedEntity> {
+    let units = |byte: usize| text.get(..byte).map_or(byte, |s| s.encode_utf16().count());
+    for e in &mut entities {
+        (e.start, e.end) = (units(e.start), units(e.end));
+    }
+    entities
+}
+
 // ---------------------------------------------------------------------------
 // Backend
 // ---------------------------------------------------------------------------
@@ -559,17 +592,17 @@ impl GlinerBackend {
                 .as_ref()
                 .ok_or("GLiNER model not loaded")?;
 
-            let input = TextInput::from_str(&[&text_owned], PII_LABELS)
-                .map_err(|e| format!("Failed to create TextInput: {}", e))?;
+            let mut entities: Vec<DetectedEntity> = Vec::new();
+            for (offset, window) in word_windows(&text_owned, MODEL_WINDOW_WORDS, MODEL_OVERLAP_WORDS) {
+                let input = TextInput::from_str(&[window], PII_LABELS)
+                    .map_err(|e| format!("Failed to create TextInput: {}", e))?;
 
-            let output = loaded
-                .model
-                .inference(input)
-                .map_err(|e| format!("GLiNER inference failed: {}", e))?;
+                let output = loaded
+                    .model
+                    .inference(input)
+                    .map_err(|e| format!("GLiNER inference failed: {}", e))?;
 
-            let mut entities = Vec::new();
-            for spans in output.spans {
-                for span in spans {
+                for span in output.spans.into_iter().flatten() {
                     let confidence = span.probability() as f32;
                     if confidence < threshold {
                         continue;
@@ -580,12 +613,17 @@ impl GlinerBackend {
                             continue;
                         }
                     }
+                    let (start, end) = (offset + span.offsets().0, offset + span.offsets().1);
+                    // Neighbouring windows overlap, so both can report the same span.
+                    if entities.iter().any(|e| e.start == start && e.end == end) {
+                        continue;
+                    }
                     entities.push(DetectedEntity {
                         text: span.text().to_string(),
                         label,
                         confidence,
-                        start: span.sequence(),
-                        end: span.sequence() + span.text().len(),
+                        start,
+                        end,
                     });
                 }
             }
@@ -620,6 +658,31 @@ mod tests {
         assert_eq!(models[1].id, "gliner-multi");
         assert_eq!(models[2].id, "gliner-large");
         assert_eq!(models[3].id, "gliner-large-q8");
+    }
+
+    #[test]
+    fn word_windows_cover_every_word_and_overlap() {
+        let text = (0..1000).map(|i| format!("wé{i}")).collect::<Vec<_>>().join(" ");
+        let windows = word_windows(&text, 300, 30);
+        for (offset, w) in &windows {
+            assert!(w.split(' ').count() <= 300);
+            assert_eq!(&text[*offset..*offset + w.len()], *w);
+        }
+        for i in 0..1000 {
+            let needle = format!("wé{i}");
+            assert!(windows.iter().any(|(_, w)| w.split(' ').any(|x| x == needle)), "{needle}");
+        }
+        assert_eq!(word_windows("short text", 300, 30), vec![(0, "short text")]);
+        assert!(word_windows("  ", 300, 30).is_empty());
+    }
+
+    #[test]
+    fn utf16_positions_match_javascript_indexing() {
+        let text = "è 😀 Ana";
+        let start = text.find("Ana").unwrap();
+        let e = DetectedEntity { text: "Ana".into(), label: "person name".into(), confidence: 1.0, start, end: start + 3 };
+        let out = to_utf16_positions(text, vec![e]);
+        assert_eq!((out[0].start, out[0].end), (5, 8));
     }
 
     #[test]
@@ -684,5 +747,54 @@ mod tests {
         backend.clear_cache();
         let guard = backend.entity_cache.lock().unwrap();
         assert!(guard.is_empty());
+    }
+}
+
+/// Runs the real ONNX model. Needs a downloaded GLiNER model and ONNX Runtime:
+/// `ORT_DYLIB_PATH=<onnxruntime lib> cargo test real_model -- --ignored --nocapture`
+#[cfg(test)]
+mod real_model_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a downloaded GLiNER model"]
+    async fn real_model_reports_character_positions() {
+        let backend = GlinerBackend::new().expect("backend");
+        let text = "Yesterday I met Giulia Bianchi, who lives in Rome. Her email is giulia.bianchi@example.com and her colleague is Peter van Dijk.";
+        let found = backend.detect_pii(text, None, None, false).await.expect("detect");
+        for e in &found {
+            println!("{:?} {} {}..{}", e.text, e.label, e.start, e.end);
+        }
+        assert!(found.len() >= 2, "expected several entities");
+        for name in ["Giulia Bianchi", "Peter van Dijk"] {
+            assert!(found.iter().any(|e| e.text == name), "missed {name}");
+        }
+        for e in &found {
+            assert_eq!(text.get(e.start..e.end), Some(e.text.as_str()), "wrong position");
+        }
+    }
+
+    /// The whole desktop path: several people, a long document with a name near
+    /// the end, and an email the model itself overlooks.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a downloaded GLiNER model"]
+    async fn real_model_redacts_everything_in_a_long_payload() {
+        let backend = GlinerBackend::new().expect("backend");
+        let filler = "The parties shall act in good faith and comply with the terms of this agreement. ".repeat(68);
+        let message = format!(
+            "I am Giulia Bianchi and my lawyer is Peter van Dijk. {filler} Signed by Marta Kowalska, marta.k@example.com."
+        );
+        let history = "Earlier I told you that Marta Kowalska owes me money.".to_string();
+        let t = std::time::Instant::now();
+        let out = crate::redaction_commands::build_redacted_payload(
+            vec![history, message], vec![], vec![0, 1], None, None, false, Some(backend),
+        )
+        .await
+        .expect("payload");
+        println!("{} chars in {:?}: {:?}", out.messages[1].len(), t.elapsed(), out.mappings);
+        assert!(out.gliner_ran);
+        for name in ["Giulia Bianchi", "Peter van Dijk", "Marta Kowalska", "marta.k@example.com"] {
+            assert!(out.messages.iter().all(|m| !m.contains(name)), "leaked {name}");
+        }
     }
 }

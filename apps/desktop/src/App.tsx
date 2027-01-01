@@ -8,6 +8,7 @@ import { BottomSheet } from "@/components/layout/BottomSheet";
 import { MobileHeader } from "@/components/layout/MobileHeader";
 import { WorkspaceLayout } from "@/components/layout/WorkspaceLayout";
 import { useGlobalShortcut } from "@/hooks/useGlobalShortcut";
+import { refreshServedModels } from "@/services/served-models";
 import { useIsMobile } from "@/hooks/useMediaQuery";
 import { useProfileStore } from "@/stores/profiles";
 import { useWizardStore } from "@/stores/wizard";
@@ -147,6 +148,11 @@ function MainApp() {
       completeWizard();
     }
   }, [chatInitialized, wizardCompleted, completeWizard]);
+
+  // Move off models the cloud provider has retired (see served-models.ts).
+  useEffect(() => {
+    if (chatInitialized && wizardCompleted) void refreshServedModels();
+  }, [chatInitialized, wizardCompleted]);
 
   // Show loading while chat store initializes
   if (!chatInitialized) {

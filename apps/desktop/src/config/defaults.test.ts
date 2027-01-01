@@ -17,9 +17,9 @@ describe("BRAND_DEFAULTS", () => {
       expect(BRAND_DEFAULTS.sovereign.defaultApiEndpoint).toBe("");
     });
 
-    it("defaultModelId is 'deepseek-ai/DeepSeek-V3'", () => {
+    it("defaultModelId is a built-in model", () => {
       expect(BRAND_DEFAULTS.sovereign.defaultModelId).toBe(
-        "deepseek-ai/DeepSeek-V3"
+        "minimax-m3.1-flash"
       );
     });
 

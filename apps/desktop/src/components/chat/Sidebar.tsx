@@ -1,3 +1,4 @@
+import { FOLLOW_DEFAULT_MODEL } from "@/stores/settings";
 import { useState, useRef, useEffect } from "react";
 import { useChatStore, usePersonasStore, useCanvasStore } from "@/stores";
 import { useWizardStore } from "@/stores/wizard";
@@ -81,11 +82,11 @@ export function Sidebar({ onSettingsClick, onSupportClick }: SidebarProps) {
   };
 
   const handleNewChat = async () => {
-    await createConversation(selectedPersonaId || "psychologist", "Qwen/Qwen3-235B-A22B");
+    await createConversation(selectedPersonaId || "psychologist", FOLLOW_DEFAULT_MODEL);
   };
 
   const handleNewIncognitoChat = async () => {
-    await createConversation(selectedPersonaId || "psychologist", "Qwen/Qwen3-235B-A22B", undefined, true);
+    await createConversation(selectedPersonaId || "psychologist", FOLLOW_DEFAULT_MODEL, undefined, true);
   };
 
   // Filter conversations by search query

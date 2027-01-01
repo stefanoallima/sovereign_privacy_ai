@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { useWizardStore } from "@/stores/wizard";
 import { useWizardAI } from "../useWizardAI";
+import { useSettingsStore } from "@/stores";
+import { fetchEndpointModels, ModelDiscoveryError } from "@/services/model-discovery";
 import {
   Key,
   CheckCircle,
@@ -19,16 +21,14 @@ function openExternal(url: string) {
     .catch(() => window.open(url, "_blank"));
 }
 
-// TODO: Replace with actual website URLs once published
-const WEBSITE_TUTORIAL_URL = "https://ailocalmind.com/docs/nebius-setup";
-const WEBSITE_ZERO_RETENTION_URL = "https://ailocalmind.com/docs/zero-data-retention";
+const DOCS_URL = "https://sovereign-ai-app.netlify.app/docs/zero-data-retention/";
 
 export function ApiConfigStep() {
   const { updateChoices, nextStep, choices } = useWizardStore();
   const { generateCommentary } = useWizardAI();
   const [apiKey, setApiKey] = useState(choices.apiKeyValue);
   const [isValidating, setIsValidating] = useState(false);
-  const [validationResult, setValidationResult] = useState<"valid" | "invalid" | null>(
+  const [validationResult, setValidationResult] = useState<"valid" | "invalid" | "unverified" | null>(
     choices.apiKeyConfigured ? "valid" : null
   );
 
@@ -37,30 +37,28 @@ export function ApiConfigStep() {
     setIsValidating(true);
     setValidationResult(null);
 
+    const trimmedKey = apiKey.trim();
     try {
-      const trimmedKey = apiKey.trim();
-      if (trimmedKey.length < 10) {
-        setValidationResult("invalid");
-        return;
-      }
-
-      const response = await fetch("https://api.studio.nebius.ai/v1/models", {
-        headers: { Authorization: `Bearer ${trimmedKey}` },
-      });
-
-      if (response.ok || response.status === 200) {
-        setValidationResult("valid");
-        updateChoices({ apiKeyConfigured: true, apiKeyValue: trimmedKey });
-        await generateCommentary(
-          "The user configured their Nebius inference token. Strongly remind them to enable zero data retention in their Nebius account settings — without it, prompts may be stored. Keep it to 2 sentences.",
-          "Your inference token is configured and working. Important reminder: make sure you have enabled zero data retention in your Nebius account settings — without it, your prompts and AI responses may be stored on Nebius servers according to their standard data policy."
-        );
-      } else {
-        setValidationResult("invalid");
-      }
-    } catch {
+      await fetchEndpointModels(
+        useSettingsStore.getState().settings.nebiusApiEndpoint,
+        trimmedKey
+      );
       setValidationResult("valid");
-      updateChoices({ apiKeyConfigured: true, apiKeyValue: apiKey.trim() });
+      updateChoices({ apiKeyConfigured: true, apiKeyValue: trimmedKey });
+      await generateCommentary(
+        "The user configured their Nebius inference token. Strongly remind them to enable zero data retention in their Nebius account settings — without it, prompts may be stored. Keep it to 2 sentences.",
+        "Your inference token works. Important reminder: make sure you have enabled zero data retention in your Nebius account settings — without it, your prompts and AI responses may be stored on Nebius servers according to their standard data policy."
+      );
+    } catch (error) {
+      const status = error instanceof ModelDiscoveryError ? error.status : undefined;
+      if (status === 401 || status === 403) {
+        setValidationResult("invalid");
+        updateChoices({ apiKeyConfigured: false, apiKeyValue: "" });
+      } else {
+        // Could not check (offline, server error). Keep the key, but don't call it valid.
+        setValidationResult("unverified");
+        updateChoices({ apiKeyConfigured: true, apiKeyValue: trimmedKey });
+      }
     } finally {
       setIsValidating(false);
     }
@@ -131,7 +129,7 @@ export function ApiConfigStep() {
               <div className="flex flex-wrap gap-3">
                 <button
                   type="button"
-                  onClick={() => openExternal(WEBSITE_ZERO_RETENTION_URL)}
+                  onClick={() => openExternal(DOCS_URL)}
                   className="flex items-center gap-1.5 text-xs font-medium text-amber-600 dark:text-amber-400 hover:underline"
                 >
                   <ExternalLink className="h-3 w-3" />
@@ -197,7 +195,7 @@ export function ApiConfigStep() {
             <li className="flex items-start gap-2.5">
               <span className="flex-shrink-0 h-5 w-5 rounded-full bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] text-[11px] font-bold flex items-center justify-center mt-0.5">1</span>
               <p className="text-xs text-[hsl(var(--muted-foreground))]">
-                Create a free account at <button type="button" onClick={() => openExternal("https://studio.nebius.ai/")} className="text-[hsl(var(--primary))] hover:underline font-medium">studio.nebius.ai</button>
+                Create a free account at <button type="button" onClick={() => openExternal("https://tokenfactory.nebius.com/")} className="text-[hsl(var(--primary))] hover:underline font-medium">tokenfactory.nebius.com</button>
               </p>
             </li>
             <li className="flex items-start gap-2.5">
@@ -221,11 +219,11 @@ export function ApiConfigStep() {
           </ol>
           <button
             type="button"
-            onClick={() => openExternal(WEBSITE_TUTORIAL_URL)}
+            onClick={() => openExternal(DOCS_URL)}
             className="flex items-center gap-1.5 mt-3 text-xs font-medium text-[hsl(var(--primary))] hover:underline"
           >
             <ExternalLink className="h-3 w-3" />
-            Full step-by-step tutorial on our website
+            Full setup guide on our website
           </button>
         </div>
 
@@ -233,7 +231,7 @@ export function ApiConfigStep() {
         <div className="flex flex-wrap gap-x-3 gap-y-2 pt-3 border-t border-[hsl(var(--border)/0.3)]">
           <button
             type="button"
-            onClick={() => openExternal("https://studio.nebius.ai/")}
+            onClick={() => openExternal("https://tokenfactory.nebius.com/")}
             className="flex items-center gap-1.5 text-xs text-[hsl(var(--primary))] hover:underline"
           >
             <ExternalLink className="h-3 w-3" />
@@ -297,6 +295,7 @@ export function ApiConfigStep() {
         <div className="space-y-3">
           <input
             type="password"
+            aria-label="Inference token"
             value={apiKey}
             onChange={(e) => {
               setApiKey(e.target.value);
@@ -326,7 +325,7 @@ export function ApiConfigStep() {
                     </p>
                     <button
                       type="button"
-                      onClick={() => openExternal(WEBSITE_ZERO_RETENTION_URL)}
+                      onClick={() => openExternal(DOCS_URL)}
                       className="flex items-center gap-1.5 mt-2 text-xs font-medium text-amber-600 dark:text-amber-400 hover:underline"
                     >
                       <ExternalLink className="h-3 w-3" />
@@ -342,6 +341,16 @@ export function ApiConfigStep() {
             <div className="flex items-center gap-2 text-red-500 text-sm">
               <AlertTriangle className="h-4 w-4" />
               <span>Invalid token. Please check and try again.</span>
+            </div>
+          )}
+
+          {validationResult === "unverified" && (
+            <div role="status" className="flex items-center gap-2 text-amber-600 text-sm">
+              <AlertTriangle className="h-4 w-4 flex-shrink-0" />
+              <span>
+                Couldn't check this token right now. It is saved; if chats fail, check it in
+                Settings.
+              </span>
             </div>
           )}
 

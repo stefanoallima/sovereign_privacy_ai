@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { usePersonasStore } from "@/stores";
 import { useWizardStore } from "@/stores/wizard";
 import { useWizardAI } from "../useWizardAI";
+import { getEffectiveMode } from "@/services/chat-routing";
 import { Check } from "lucide-react";
 import { BRAND } from "@/config/branding";
 import { filterVisiblePersonas } from "@/config/filters";
@@ -16,18 +17,24 @@ export function PersonaStep() {
     updateChoices({ defaultPersonaId: personaId });
     const persona = personas.find((p) => p.id === personaId);
     if (persona) {
-      // Pre-built contextual fallbacks per persona type for instant feedback
-      const fallbackMap: Record<string, string> = {
-        psychologist: `${persona.name} can help you explore your thoughts and emotions in a safe, private space. Since everything stays on your device, you can be completely open without worrying about your personal reflections being stored anywhere.`,
-        "life-coach": `${persona.name} will help you set goals, build habits, and navigate life transitions. Having a private AI coach means you can discuss your ambitions and challenges honestly, without any of it leaving your device.`,
-        "career-coach": `${persona.name} can guide you through career decisions, interview prep, and professional growth. Sensitive career topics like salary negotiations or workplace issues stay completely private.`,
-        "tax-advisor": `${persona.name} is great for understanding tax concepts and planning — especially useful since tax questions involve highly sensitive financial data that you'd want to keep private.`,
-      };
-
-      const fallback = fallbackMap[persona.id] || `${persona.name} is a great choice! ${persona.description}. You can switch between personas anytime during your conversations.`;
+      // Say where the conversation really goes: it depends on the mode picked
+      // earlier and on the advisor, not on the topic.
+      const mode = getEffectiveMode(
+        ({ maximum: "local", balanced: "hybrid", performance: "cloud" } as const)[
+          choices.privacyMode ?? "performance"
+        ],
+        persona
+      );
+      const where = {
+        local: "These chats are answered on your device and are not sent anywhere.",
+        hybrid:
+          "Personal details are replaced on your device, and you can review each message before it goes to the cloud.",
+        cloud: "These chats are sent to your cloud AI provider.",
+      }[mode];
+      const fallback = `${persona.name}: ${persona.description}. ${where} You can switch personas anytime.`;
 
       await generateCommentary(
-        `The user chose the "${persona.name}" persona: ${persona.description}. Give a brief encouraging comment about this choice, mentioning how privacy helps with this topic.`,
+        `The user chose the "${persona.name}" persona: ${persona.description}. Privacy fact you must not contradict or go beyond: "${where}" Give a brief encouraging comment about this choice that includes that fact.`,
         fallback
       );
     }

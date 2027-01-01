@@ -1,5 +1,6 @@
 import { useWizardStore } from "@/stores/wizard";
 import { useSettingsStore, usePersonasStore } from "@/stores";
+import { refreshServedModels } from "@/services/served-models";
 import { useWizardAI } from "../useWizardAI";
 import { useEffect, useRef } from "react";
 import {
@@ -23,8 +24,8 @@ const PRIVACY_LABELS = {
 
 export function SettingsPreview() {
   const { choices, goToStep, completeWizard } = useWizardStore();
-  const { updateSettings, setApiKey } = useSettingsStore();
-  const { selectPersona, personas, updatePersona } = usePersonasStore();
+  const { updateSettings, setApiKey, setPrivacyMode } = useSettingsStore();
+  const { selectPersona, personas } = usePersonasStore();
   const { generateCommentary } = useWizardAI();
   const hasGeneratedSummary = useRef(false);
 
@@ -50,11 +51,14 @@ export function SettingsPreview() {
   }, []);
 
   const handleApply = () => {
-    // Apply privacy mode settings
-    if (choices.privacyMode === "maximum") {
-      updateSettings({ airplaneMode: true });
-    } else {
-      updateSettings({ airplaneMode: false });
+    // The mode is enough: advisors keep their own stricter settings, e.g. the
+    // Health Coach stays on the device whatever is picked here.
+    if (choices.privacyMode) {
+      setPrivacyMode(
+        ({ maximum: "local", balanced: "hybrid", performance: "cloud" } as const)[
+          choices.privacyMode
+        ]
+      );
     }
 
     // Apply cloud trust level
@@ -75,24 +79,7 @@ export function SettingsPreview() {
       selectPersona(choices.defaultPersonaId);
     }
 
-    // Configure persona backends based on privacy mode
-    if (choices.privacyMode === "balanced") {
-      personas.forEach((persona) => {
-        updatePersona(persona.id, {
-          preferred_backend: "hybrid",
-          enable_local_anonymizer: true,
-        });
-      });
-    } else if (choices.privacyMode === "performance") {
-      personas.forEach((persona) => {
-        if (!persona.requiresPIIVault) {
-          updatePersona(persona.id, {
-            preferred_backend: "nebius",
-          });
-        }
-      });
-    }
-
+    void refreshServedModels();
     completeWizard();
   };
 
@@ -165,7 +152,7 @@ export function SettingsPreview() {
               <div>
                 <p className="text-sm font-medium">Cloud AI Provider</p>
                 <p className="text-xs text-[hsl(var(--muted-foreground))]">
-                  {choices.apiKeyConfigured ? "Nebius AI Studio — configured" : "Not configured"}
+                  {choices.apiKeyConfigured ? "Nebius — configured" : "Not configured"}
                 </p>
               </div>
             </div>

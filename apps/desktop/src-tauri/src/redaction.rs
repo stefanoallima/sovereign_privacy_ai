@@ -52,7 +52,14 @@ impl CompiledRedactor {
             if pattern.is_empty() {
                 continue;
             }
-            let full_pattern = format!("(?i){}", pattern);
+            // A detected "Jan" must not turn "January" into "[PERSON_NAME_1]uary".
+            let short_word = term.value.chars().count() <= 3
+                && term.value.chars().all(char::is_alphanumeric);
+            let full_pattern = if short_word {
+                format!(r"(?i)\b{}\b", pattern)
+            } else {
+                format!("(?i){}", pattern)
+            };
             if let Ok(re) = Regex::new(&full_pattern) {
                 patterns.push(full_pattern);
                 terms.push(CompiledTerm {
@@ -359,6 +366,17 @@ mod tests {
         assert_eq!(result.text, "Hello [NAME], welcome back.");
         assert_eq!(result.mappings.get("[NAME]"), Some(&"Alice".to_string()));
         assert_eq!(result.redaction_count, 1);
+    }
+
+    #[test]
+    fn short_values_match_whole_words_only() {
+        let terms = vec![RedactTerm {
+            label: "person name".into(),
+            value: "Jan".into(),
+            replacement: "[PERSON_NAME_1]".into(),
+        }];
+        let result = redact_text("jan's plan for January", &terms);
+        assert_eq!(result.text, "[PERSON_NAME_1]'s plan for January");
     }
 
     #[test]

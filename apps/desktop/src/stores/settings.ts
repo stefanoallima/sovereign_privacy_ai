@@ -63,48 +63,83 @@ const DEFAULT_OLLAMA_MODELS: LLMModel[] = [
   },
 ];
 
-// Cloud models available on tokenfactory.nebius.com
+// Cloud models on tokenfactory.nebius.com, in order of preference. The first one the
+// endpoint actually serves becomes the default (see applyServedModels), so a model
+// being retired, or not yet available to an account, does not break chat.
 const DEFAULT_MODELS: LLMModel[] = [
   {
-    id: "minimax-m2",
+    id: "minimax-m3.1-flash",
     provider: "nebius",
-    apiModelId: "MiniMaxAI/MiniMax-M2.1",
-    name: "MiniMax M2.1",
-    contextWindow: 128000,
-    speedTier: "medium",
+    apiModelId: "MiniMaxAI/MiniMax-M3.1-Flash",
+    name: "MiniMax M3.1 Flash",
+    contextWindow: 1000000,
+    speedTier: "fast",
     intelligenceTier: "very-high",
-    inputCostPer1M: 0,
-    outputCostPer1M: 0,
+    inputCostPer1M: 0.15,
+    outputCostPer1M: 0.6,
     isEnabled: true,
     isDefault: true,
   },
   {
-    id: "kimi-k2",
+    id: "qwen3.8-27b",
     provider: "nebius",
-    apiModelId: "moonshotai/Kimi-K2.5",
-    name: "Kimi K2.5",
-    contextWindow: 128000,
-    speedTier: "medium",
+    apiModelId: "Qwen/Qwen3.8-27B",
+    name: "Qwen3.8 27B",
+    contextWindow: 1000000,
+    speedTier: "fast",
     intelligenceTier: "very-high",
-    inputCostPer1M: 0,
-    outputCostPer1M: 0,
+    inputCostPer1M: 0.45,
+    outputCostPer1M: 3,
     isEnabled: true,
     isDefault: false,
   },
   {
-    id: "qwen3-32b",
+    id: "deepseek-v4.1-flash",
     provider: "nebius",
-    apiModelId: "Qwen/Qwen3-32B",
-    name: "Qwen3 32B",
+    apiModelId: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    name: "DeepSeek V4.1 Flash",
+    contextWindow: 1000000,
+    speedTier: "fast",
+    intelligenceTier: "very-high",
+    inputCostPer1M: 0.3,
+    outputCostPer1M: 1.2,
+    isEnabled: true,
+    isDefault: false,
+  },
+  {
+    id: "glm-5.3-flash",
+    provider: "nebius",
+    apiModelId: "zai-org/GLM-5.3-Flash",
+    name: "GLM 5.3 Flash",
     contextWindow: 128000,
     speedTier: "fast",
     intelligenceTier: "high",
-    inputCostPer1M: 0,
-    outputCostPer1M: 0,
+    inputCostPer1M: 0.15,
+    outputCostPer1M: 0.5,
+    isEnabled: true,
+    isDefault: false,
+  },
+  {
+    id: "gpt-oss-120b",
+    provider: "nebius",
+    apiModelId: "openai/gpt-oss-120b",
+    name: "gpt-oss 120B",
+    contextWindow: 131000,
+    speedTier: "fast",
+    intelligenceTier: "high",
+    inputCostPer1M: 0.15,
+    outputCostPer1M: 0.6,
     isEnabled: true,
     isDefault: false,
   },
 ];
+
+// Models Nebius has shut down. A saved choice of one of these moves to the default.
+const RETIRED_API_MODELS = new Set([
+  "MiniMaxAI/MiniMax-M2.1",
+  "MiniMaxAI/MiniMax-M3",
+  "moonshotai/Kimi-K2.5",
+]);
 
 // Cloud models available on the Normattiva legal-AI platform.
 // Endpoint is configured in AppSettings; the desktop points the
@@ -157,12 +192,17 @@ export function resolveNormattivaEndpoint(stored: string | undefined | null): st
   return NORMATTIVA_DEFAULT_ENDPOINT;
 }
 
+/** modelId for a new chat that should use whatever the default model is at send time. */
+export const FOLLOW_DEFAULT_MODEL = "";
+
 // ---- User-added models --------------------------------------------------------------
 // Users can add model ids their endpoint serves without an app update. Custom models
 // carry a `custom-` id prefix so migrations and "replace list" can tell them apart from
 // the built-in defaults and keep them.
 const CUSTOM_MODEL_PREFIX = "custom-";
 const isCustomModelId = (id: string) => id.startsWith(CUSTOM_MODEL_PREFIX);
+// Models from "Fetch models → replace list" (see replaceCloudModels).
+const isUserModelId = (id: string) => isCustomModelId(id) || id.startsWith("cloud-");
 
 type CloudProvider = "nebius" | "normattiva";
 
@@ -190,7 +230,8 @@ function sanitizeCustomModels(list: unknown): LLMModel[] {
     if (
       !m ||
       typeof m.id !== "string" ||
-      !isCustomModelId(m.id) ||
+      !isUserModelId(m.id) ||
+      RETIRED_API_MODELS.has(m.apiModelId ?? "") ||
       (m.provider !== "nebius" && m.provider !== "normattiva") ||
       typeof m.apiModelId !== "string" ||
       !isValidApiModelId(m.apiModelId) ||
@@ -199,8 +240,8 @@ function sanitizeCustomModels(list: unknown): LLMModel[] {
       continue;
     }
     seen.add(m.id);
-    out.push(
-      buildCustomModel(m.provider, m.apiModelId, {
+    out.push({
+      ...buildCustomModel(m.provider, m.apiModelId, {
         name: typeof m.name === "string" && m.name.trim() ? m.name.slice(0, 120) : undefined,
         contextWindow:
           typeof m.contextWindow === "number" && m.contextWindow > 0 ? m.contextWindow : 128000,
@@ -208,9 +249,10 @@ function sanitizeCustomModels(list: unknown): LLMModel[] {
         intelligenceTier: m.intelligenceTier ?? "high",
         inputCostPer1M: typeof m.inputCostPer1M === "number" && m.inputCostPer1M >= 0 ? m.inputCostPer1M : 0,
         outputCostPer1M: typeof m.outputCostPer1M === "number" && m.outputCostPer1M >= 0 ? m.outputCostPer1M : 0,
-        isEnabled: m.isEnabled !== false,
-      })
-    );
+        isEnabled: m.isEnabled !== false || m.notServed === true,
+      }),
+      id: m.id.startsWith("cloud-") ? m.id : customModelId(m.provider, m.apiModelId),
+    });
   }
   return out;
 }
@@ -246,7 +288,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   mem0ApiKey: "",
   enableMemory: false,
   useLocalMemory: true,
-  defaultModelId: "minimax-m2",
+  defaultModelId: DEFAULT_MODELS[0].id,
   enabledModelIds: DEFAULT_MODELS.map((m) => m.id),
   defaultVoiceId: "en_US-lessac-medium",
   speechRate: 1.0,
@@ -256,8 +298,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   // Privacy Mode
   privacyMode: "cloud",
   localModeModel: "qwen3-1.7b",
-  hybridModeModel: "minimax-m2",
-  cloudModeModel: "minimax-m2",
+  hybridModeModel: DEFAULT_MODELS[0].id,
+  cloudModeModel: DEFAULT_MODELS[0].id,
   // Backward compat (derived from privacyMode)
   airplaneMode: false,
   airplaneModeModel: "qwen3-1.7b",
@@ -284,7 +326,32 @@ const DEFAULT_SETTINGS: AppSettings = {
 const FRESH_INSTALL_DEFAULTS = {
   ...DEFAULT_SETTINGS,
   ...BRAND_DEFAULTS[BRAND],
+  hybridModeModel: BRAND_DEFAULTS[BRAND].defaultModelId,
+  cloudModeModel: BRAND_DEFAULTS[BRAND].defaultModelId,
 } as AppSettings;
+
+/**
+ * Two pairs of settings say the same thing (the older names are kept for saved
+ * data). Writing one must update the other, or the UI shows one mode while
+ * messages are sent in another.
+ */
+function syncPairedSettings(partial: Partial<AppSettings>): Partial<AppSettings> {
+  const out = { ...partial };
+  if (out.privacyMode !== undefined) {
+    if (BRAND_DEFAULTS[BRAND].hideOllama) out.privacyMode = "cloud";
+    out.airplaneMode = out.privacyMode === "local";
+  } else if (out.airplaneMode !== undefined) {
+    // Turning airplane mode off keeps Hybrid if that was selected.
+    if (BRAND_DEFAULTS[BRAND].hideOllama) out.airplaneMode = false;
+    else if (out.airplaneMode) out.privacyMode = "local";
+  }
+  const localModel = out.localModeModel ?? out.airplaneModeModel;
+  if (localModel !== undefined) {
+    out.localModeModel = localModel;
+    out.airplaneModeModel = localModel;
+  }
+  return out;
+}
 
 interface SettingsStore {
   settings: AppSettings;
@@ -313,6 +380,8 @@ interface SettingsStore {
   addModelsFromIds: (provider: CloudProvider, apiModelIds: string[]) => number;
   removeCustomModel: (modelId: string) => void;
   replaceCloudModels: (ids: string[]) => void;
+  /** Given what the endpoint serves, turn off models it doesn't and pick a default it does. */
+  applyServedModels: (servedApiIds: string[]) => void;
   resetToDefaults: () => void;
 
   // Selectors
@@ -329,7 +398,6 @@ interface SettingsStore {
   /** An enabled Nebius cloud model for lightweight jobs such as conversation titles. */
   getTitleModel: () => LLMModel | undefined;
   isAirplaneModeActive: () => boolean;
-  getActivePrivacyMode: (persona?: any) => 'local' | 'hybrid' | 'cloud' | 'custom';
   getAllModels: () => LLMModel[];
   getLocalModels: () => LLMModel[];
   getCloudModels: () => LLMModel[];
@@ -345,7 +413,15 @@ export const useSettingsStore = create<SettingsStore>()(
 
       updateSettings: (partial) =>
         set((state) => ({
-          settings: { ...state.settings, ...partial },
+          settings: {
+            ...state.settings,
+            ...syncPairedSettings(partial),
+            ...(partial.airplaneMode === false &&
+            partial.privacyMode === undefined &&
+            state.settings.privacyMode === "local"
+              ? { privacyMode: "cloud" as const }
+              : {}),
+          },
         })),
 
       setApiKey: (key) =>
@@ -417,20 +493,9 @@ export const useSettingsStore = create<SettingsStore>()(
         }),
 
       toggleAirplaneMode: () =>
-        set((state) => ({
-          settings: {
-            ...state.settings,
-            airplaneMode: !state.settings.airplaneMode,
-          },
-        })),
+        get().updateSettings({ airplaneMode: !get().settings.airplaneMode }),
 
-      setAirplaneModeModel: (model) =>
-        set((state) => ({
-          settings: {
-            ...state.settings,
-            airplaneModeModel: model,
-          },
-        })),
+      setAirplaneModeModel: (model) => get().updateSettings({ airplaneModeModel: model }),
 
       setPrivacyMode: (mode) =>
         set((state) => {
@@ -570,9 +635,40 @@ export const useSettingsStore = create<SettingsStore>()(
           };
         }),
 
+      applyServedModels: (servedApiIds) =>
+        set((state) => {
+          const served = new Set(servedApiIds);
+          if (served.size === 0) return state;
+          // Other gateways may serve more than they list, so there only the
+          // built-in models are judged; Nebius lists everything it serves.
+          const complete = state.settings.nebiusApiEndpoint.includes("nebius.");
+          const models = state.models.map((m) => {
+            if (!complete && isUserModelId(m.id)) return m;
+            if (!served.has(m.apiModelId)) {
+              return m.isEnabled ? { ...m, isEnabled: false, notServed: true } : m;
+            }
+            return m.notServed ? { ...m, isEnabled: true, notServed: false } : m;
+          });
+          const usable = models.find((m) => m.isEnabled && served.has(m.apiModelId));
+          if (!usable) return state;
+          const gone = new Set(models.filter((m) => m.notServed).map((m) => m.id));
+          const move = (id: string) => (gone.has(id) ? usable.id : id);
+          const defaultModelId = move(state.settings.defaultModelId);
+          return {
+            models: models.map((m) => ({ ...m, isDefault: m.id === defaultModelId })),
+            settings: {
+              ...state.settings,
+              enabledModelIds: models.filter((m) => m.isEnabled).map((m) => m.id),
+              defaultModelId,
+              cloudModeModel: move(state.settings.cloudModeModel),
+              hybridModeModel: move(state.settings.hybridModeModel),
+            },
+          };
+        }),
+
       resetToDefaults: () =>
         set({
-          settings: DEFAULT_SETTINGS,
+          settings: FRESH_INSTALL_DEFAULTS,
           models: DEFAULT_MODELS,
           ollamaModels: DEFAULT_OLLAMA_MODELS,
           normattivaModels: DEFAULT_NORMATTIVA_MODELS,
@@ -664,12 +760,6 @@ export const useSettingsStore = create<SettingsStore>()(
 
       isAirplaneModeActive: () => get().settings.privacyMode === 'local',
 
-      getActivePrivacyMode: (_persona?: any) => {
-        // The user's explicit pill selection (settings.privacyMode) always wins.
-        // Persona preferred_backend is a routing default, not a UI override.
-        return get().settings.privacyMode;
-      },
-
       getAllModels: () => [
         ...get().models,
         ...get().ollamaModels,
@@ -685,7 +775,7 @@ export const useSettingsStore = create<SettingsStore>()(
     }),
     {
       name: "assistant-settings",
-      version: 19, // v19: add brand + legalDisclaimerAcknowledged (dual-marketing build flavor); v18 = normattiva endpoint repoint (B5)
+      version: 20, // v20: current Nebius models, paired settings kept in sync; v19: add brand + legalDisclaimerAcknowledged (dual-marketing build flavor); v18 = normattiva endpoint repoint (B5)
       migrate: (persisted: unknown, _version: number) => {
         // On version change, preserve user settings and the models the user added, but
         // reset the built-in model lists to the new defaults.
@@ -696,17 +786,29 @@ export const useSettingsStore = create<SettingsStore>()(
         }>;
         const keepCustom = (list: unknown, defaults: LLMModel[]) => {
           const custom = sanitizeCustomModels(list);
-          return [...defaults, ...custom.filter((c) => !defaults.some((d) => d.id === c.id))];
+          return [
+            ...defaults,
+            ...custom.filter(
+              (c) => !defaults.some((d) => d.id === c.id || d.apiModelId === c.apiModelId)
+            ),
+          ];
         };
         const old = p?.settings ?? {} as Record<string, any>;
         // Keep the user's chosen default/cloud/hybrid model across a version bump when it
         // still exists after the reset (built-ins + their custom models); otherwise fall
         // back to the built-in default. Previously these were always reset to minimax-m2.
         const migratedModels = keepCustom(p?.models, DEFAULT_MODELS);
-        const keepSelection = (id: unknown): string =>
-          typeof id === 'string' && migratedModels.some((m) => m.id === id) ? id : BRAND_DEFAULTS[BRAND].defaultModelId;
+        const keepSelection = (id: unknown): string => {
+          if (typeof id !== 'string') return BRAND_DEFAULTS[BRAND].defaultModelId;
+          if (migratedModels.some((m) => m.id === id)) return id;
+          // The user added a model that has since become a built-in one.
+          const api = Array.isArray(p?.models) ? p.models.find((m) => m?.id === id)?.apiModelId : undefined;
+          return (
+            migratedModels.find((m) => m.apiModelId === api)?.id ?? BRAND_DEFAULTS[BRAND].defaultModelId
+          );
+        };
         // Migrate airplaneMode → privacyMode
-        const privacyMode = old.airplaneMode ? 'local' as const : (old.privacyMode ?? 'cloud' as const);
+        const privacyMode = BRAND_DEFAULTS[BRAND].hideOllama ? 'cloud' as const : old.airplaneMode ? 'local' as const : (old.privacyMode ?? 'cloud' as const);
         return {
           settings: {
             ...DEFAULT_SETTINGS,
@@ -724,7 +826,7 @@ export const useSettingsStore = create<SettingsStore>()(
             // existing Sovereign users.
             nebiusApiEndpoint: BRAND_DEFAULTS[BRAND].defaultApiEndpoint || old.nebiusApiEndpoint || DEFAULT_SETTINGS.nebiusApiEndpoint,
             airplaneMode: privacyMode === 'local',
-            airplaneModeModel: old.airplaneModeModel ?? 'qwen3-1.7b',
+            airplaneModeModel: old.localModeModel ?? old.airplaneModeModel ?? 'qwen3-1.7b',
             glinerEnabled: old.glinerEnabled ?? false,
             glinerModelId: old.glinerModelId ?? null,
             glinerConfidenceThreshold: old.glinerConfidenceThreshold ?? 0.4,

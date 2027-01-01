@@ -10,13 +10,31 @@
 
 import { useCallback, useRef, useState } from "react";
 import { useChatStore, useSettingsStore, usePersonasStore } from "@/stores";
-import { useUserContextStore, selectActiveProfile } from "@/stores/userContext";
-import { getCloudClient, type ChatMessage } from "@/services/nebius";
-import { getMem0Client, formatMemoriesAsContext } from "@/services/mem0";
+import { getCloudClient } from "@/services/nebius";
+import { getMem0Client } from "@/services/mem0";
 import { previewPrivacyProcessing } from "@/services/privacy-chat-service";
 import { getTaxGroundingContext } from "@/services/tax-grounding-service";
-import { withoutCurrentMessage } from "@/services/chat-history";
-import { jsFallbackRedact } from "@/services/redact-fallback";
+import { withoutCurrentMessage, withoutLocalTurns } from "@/services/chat-history";
+import type { GlinerEntity } from "@/services/cloud-redaction";
+import {
+  buildCloudPayload,
+  messageText,
+  shareableCanvasDocs,
+  toChatMessages,
+  withMessage,
+  withoutSections,
+  type CloudPayload,
+  type SectionKind,
+} from "@/services/cloud-payload";
+import {
+  allowsBackgroundCloud,
+  allowsCloudDelegation,
+  getEffectiveMode,
+  isDeviceOnly,
+  needsReview,
+  requiresDetection,
+  type EffectiveMode,
+} from "@/services/chat-routing";
 import {
   processChatWithPrivacy,
   type ProcessedChatRequest,
@@ -89,183 +107,7 @@ function pickCloudClient(
   );
 }
 
-interface DetectedEntity {
-  text: string;
-  label: string;
-  confidence: number;
-  start: number;
-  end: number;
-}
-
-/**
- * Apply GLiNER PII detection to sanitize text before cloud sends.
- * Returns the sanitized text and a mapping of placeholders to original values.
- */
-// GLiNER (ONNX) has a bounded context window; oversized text would be silently
-// truncated or error. Skip GLiNER above this size — term-matching still applies.
-const GLINER_MAX_CHARS = 6000;
-
-async function applyGlinerPiiRedaction(
-  text: string,
-  onEntitiesDetected?: (entities: DetectedEntity[]) => void,
-  useCache = true
-): Promise<{
-  sanitized: string;
-  mappings: Map<string, string>;
-  entityCount: number;
-}> {
-  // Size guard (oversized content → skip GLiNER, leave term-matching to cover it).
-  if (!text || text.length > GLINER_MAX_CHARS) {
-    return { sanitized: text, mappings: new Map(), entityCount: 0 };
-  }
-  try {
-    const entities = await invoke<DetectedEntity[]>("detect_pii_with_gliner", {
-      text,
-      confidenceThreshold: null,
-      enabledLabels: null,
-      useCache,
-    });
-    if (!entities || entities.length === 0) {
-      return { sanitized: text, mappings: new Map(), entityCount: 0 };
-    }
-    if (onEntitiesDetected && entities.length > 0) {
-      onEntitiesDetected(entities);
-    }
-
-    // Sort by position descending so replacements don't shift indices
-    const sorted = [...entities].sort((a, b) => b.start - a.start);
-    let sanitized = text;
-    const mappings = new Map<string, string>();
-
-    const validEntities: Array<{ entity: DetectedEntity; original: string }> = [];
-    for (const entity of sorted) {
-      const original = sanitized.substring(entity.start, entity.end);
-      if (
-        original
-          .toLowerCase()
-          .includes(entity.text.toLowerCase().substring(0, 3))
-      ) {
-        validEntities.push({ entity, original });
-      }
-    }
-
-    if (validEntities.length > 0) {
-      // Resolve all detected values in ONE batch (one encrypted store persist + backup).
-      const { useUserContextStore } = await import("@/stores/userContext");
-      const tokens = useUserContextStore
-        .getState()
-        .ensureRedactTermsBatch(
-          validEntities.map(({ entity, original }) => ({
-            label: entity.label,
-            value: original,
-          }))
-        );
-
-      for (let i = 0; i < validEntities.length; i++) {
-        const { entity, original } = validEntities[i];
-        const placeholder = tokens[i];
-        // Skip degenerate cases (too short / no stable token formed).
-        if (!placeholder || placeholder === original) continue;
-        sanitized =
-          sanitized.substring(0, entity.start) +
-          placeholder +
-          sanitized.substring(entity.end);
-        mappings.set(placeholder, original);
-      }
-    }
-
-    return { sanitized, mappings, entityCount: entities.length };
-  } catch (error) {
-    console.warn(
-      "GLiNER PII detection unavailable, proceeding without:",
-      error
-    );
-    return { sanitized: text, mappings: new Map(), entityCount: 0 };
-  }
-}
-
-/**
- * Call the Rust redaction engine via Tauri invoke.
- * Falls back to a JS implementation if the Rust command is unavailable.
- */
-async function rustRedact(
-  text: string,
-  terms: Array<{ label: string; value: string; replacement: string }>
-): Promise<{
-  text: string;
-  mappings: Map<string, string>;
-  count: number;
-}> {
-  try {
-    const result = await invoke<{
-      text: string;
-      mappings: Record<string, string>;
-      redaction_count: number;
-    }>("redact_text_command", {
-      text,
-      terms: terms.map((t) => ({
-        label: t.label,
-        value: t.value,
-        replacement: t.replacement,
-      })),
-    });
-    return {
-      text: result.text,
-      mappings: new Map(Object.entries(result.mappings)),
-      count: result.redaction_count,
-    };
-  } catch (err) {
-    console.warn(
-      "Rust redact_text_command unavailable, falling back to JS:",
-      err
-    );
-    return jsFallbackRedact(text, terms);
-  }
-}
-
-/**
- * Apply custom redaction terms via the Rust engine (with JS fallback).
- * Replaces each term's value with its replacement string.
- * The replacement strings are unique and can be mapped back to originals
- * for rehydration.
- */
-async function applyCustomRedaction(
-  text: string,
-  terms: Array<{ label: string; value: string; replacement: string }>
-): Promise<{ sanitized: string; mappings: Map<string, string> }> {
-  const result = await rustRedact(text, terms);
-  return { sanitized: result.text, mappings: result.mappings };
-}
-
-/**
- * Apply custom redaction terms to any text (case-insensitive) via the Rust
- * engine. Used for full-pipeline anonymization of context, history, canvas,
- * and memories.
- */
-async function redactText(
-  text: string,
-  terms: Array<{ label: string; value: string; replacement: string }>
-): Promise<{
-  anonymized: string;
-  mappings: Map<string, string>;
-  categories: Map<string, number>;
-}> {
-  const result = await rustRedact(text, terms);
-
-  // Derive per-label category counts from which terms matched
-  const categories = new Map<string, number>();
-  for (const [replacement] of result.mappings) {
-    const matchedTerm = terms.find((t) => t.replacement === replacement);
-    if (matchedTerm) {
-      categories.set(
-        matchedTerm.label,
-        (categories.get(matchedTerm.label) || 0) + 1
-      );
-    }
-  }
-
-  return { anonymized: result.text, mappings: result.mappings, categories };
-}
+type DetectedEntity = GlinerEntity;
 
 export interface PrivacyStatus {
   /** Current privacy mode */
@@ -290,30 +132,13 @@ export interface PrivacyStatus {
   hadFallback: boolean;
 }
 
-export interface PiiCategoryCount {
-  label: string;
-  count: number;
-}
-
-export interface PiiContentSourceCount {
-  source: string;
-  redactionCount: number;
-}
-
-export interface PiiReport {
-  totalRedactions: number;
-  categories: PiiCategoryCount[];
-  contentSources: PiiContentSourceCount[];
-}
-
 export interface PendingReview {
   originalMessage: string;
-  processedPrompt: string;
+  /** Exactly what will be sent if the user approves. */
+  payload: CloudPayload;
   processed: ProcessedChatRequest;
   targetPersona: any;
   model: any;
-  glinerMappings?: Map<string, string>;
-  piiReport?: PiiReport;
 }
 
 const SUMMARY_INTERVAL = 5; // generate a summary every N assistant messages
@@ -326,8 +151,10 @@ async function maybeGenerateProjectSummary(
     normattivaApiKey: string;
     normattivaApiEndpoint: string;
   },
-  model: { apiModelId?: string; provider?: string } | undefined
+  model: { apiModelId?: string; provider?: string } | undefined,
+  persona: Parameters<typeof pickCloudClient>[0]
 ) {
+  if (!model?.apiModelId || model.provider === "ollama") return;
   try {
     const { useChatStore } = await import("@/stores/chat");
     const { useCanvasStore } = await import("@/stores/canvas");
@@ -345,23 +172,15 @@ async function maybeGenerateProjectSummary(
     if (assistantCount === 0 || assistantCount % SUMMARY_INTERVAL !== 0) return;
 
     // Gather all conversation text (last 20 messages max to keep prompt small)
-    const recent = allMessages.slice(-20);
+    const recent = withoutLocalTurns(allMessages).shareable.slice(-20);
+    if (recent.length === 0) return;
     const transcript = recent
       .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`)
       .join("\n\n");
 
     // Also include existing canvas docs as context
     const canvasState = useCanvasStore.getState();
-    const convDocs = canvasState.getDocumentsByConversation(conversationId);
-    const projectDocs = conversation.projectId
-      ? canvasState.getDocumentsByProject(conversation.projectId)
-      : [];
-    const seen = new Set<string>();
-    const allDocs = [...convDocs, ...projectDocs].filter((d) => {
-      if (seen.has(d.id)) return false;
-      seen.add(d.id);
-      return true;
-    });
+    const { docs: allDocs } = await shareableCanvasDocs(conversation);
     const docsContext =
       allDocs.length > 0
         ? `\n\nExisting project documents:\n${allDocs.map((d) => `## ${d.title}\n${d.content}`).join("\n\n")}`
@@ -374,12 +193,14 @@ async function maybeGenerateProjectSummary(
     );
     const tRes = await redactForCloud(transcript);
     const dRes = await redactForCloud(docsContext);
+    // No one reviews this request, so without detection it is not sent.
+    if (!tRes.detectionRan || !dRes.detectionRan) return;
     const summaryMappings = new Map<string, string>([
       ...tRes.mappings,
       ...dRes.mappings,
     ]);
 
-    const client = pickCloudClient(null, model, settings);
+    const client = pickCloudClient(persona, model, settings);
 
     const summaryPrompt = `You are a project secretary. Based on the conversation transcript below, write a concise project minutes document in Markdown. Include:
 - Key decisions made
@@ -394,7 +215,7 @@ Transcript:
 ${tRes.redacted}`;
 
     const stream = client.streamChatCompletion({
-      model: model?.apiModelId || "deepseek-ai/DeepSeek-V3",
+      model: model.apiModelId,
       messages: [{ role: "user", content: summaryPrompt }],
       temperature: 0.3,
       max_tokens: 1024,
@@ -467,7 +288,6 @@ export function usePrivacyChat() {
   const isAirplaneModeActive = useSettingsStore((s) => s.isAirplaneModeActive);
   const getSelectedPersona = usePersonasStore((s) => s.getSelectedPersona);
   const personas = usePersonasStore((s) => s.personas);
-  const activeUserProfile = useUserContextStore(selectActiveProfile);
 
   /**
    * Check privacy status for a persona before sending
@@ -488,53 +308,24 @@ export function usePrivacyChat() {
   }, []);
 
   /**
-   * Send a single message to one persona with privacy-first processing.
-   * Routing priority:
-   *   1. If model is local (provider === 'ollama') → always local inference
-   *   2. If persona has custom backend override → use persona config
-   *   3. Otherwise use global privacyMode from settings
+   * Send a single message to one persona. `getEffectiveMode` decides where it may
+   * go; everything bound for the cloud goes through `sendToCloud`.
    */
   const sendSingleMessage = useCallback(
     async (content: string, targetPersona: any, model: any) => {
-      const privacyMode = settings.privacyMode;
-
-      // Update privacy status to processing
+      const mode = getEffectiveMode(settings.privacyMode, targetPersona, model);
       setPrivacyStatus({
         mode: "processing",
         icon: "⏳",
         label: "Processing",
         explanation:
-          privacyMode === "local"
-            ? "Processing locally..."
-            : "Analyzing privacy requirements...",
+          mode === "local" ? "Processing locally..." : "Checking for personal data...",
         hadFallback: false,
       });
-
-      // LOCAL MODEL: always route to local inference regardless of mode
-      if (model?.provider === "ollama") {
+      if (mode === "local") {
         await sendLocalOnly(content, targetPersona, model);
-        return;
-      }
-
-      // User's pill selection (privacyMode) controls routing.
-      // enable_local_anonymizer on the persona still forces the privacy pipeline
-      // even in cloud mode, as a safety net for privacy-sensitive personas.
-      if (privacyMode === "local") {
-        await sendLocalOnly(content, targetPersona, model);
-      } else if (privacyMode === "hybrid") {
-        await sendWithPrivacy(content, targetPersona, model);
       } else {
-        // Cloud mode — still run the privacy pipeline if the persona requires
-        // anonymization, or if the user wants to review every cloud send
-        // (sendDirect has no review step).
-        if (
-          targetPersona?.enable_local_anonymizer ||
-          settings.alwaysReviewBeforeSend
-        ) {
-          await sendWithPrivacy(content, targetPersona, model);
-        } else {
-          await sendDirect(content, targetPersona, model);
-        }
+        await sendToCloud(content, targetPersona, modelForPersona(targetPersona, model), mode);
       }
     },
     [
@@ -620,6 +411,10 @@ export function usePrivacyChat() {
         content: content.trim(),
         personaId: targetPersona?.id,
         attachments,
+        privacyLevel:
+          getEffectiveMode(settings.privacyMode, targetPersona, model) === "local"
+            ? "local-only"
+            : undefined,
       });
 
       setLoading(true);
@@ -670,6 +465,17 @@ export function usePrivacyChat() {
         content: content.trim(),
         personaId: targetPersonas[0]?.id,
         attachments,
+        // With a mixed group the question itself does go to the cloud.
+        privacyLevel: targetPersonas.every(
+          (p) =>
+            getEffectiveMode(
+              settings.privacyMode,
+              p,
+              resolveModel(conversation.modelId)
+            ) === "local"
+        )
+          ? "local-only"
+          : undefined,
       });
 
       setLoading(true);
@@ -911,14 +717,18 @@ export function usePrivacyChat() {
       const isAvailable = await invoke<boolean>("ollama_is_available");
       if (!isAvailable) {
         throw new Error(
-          "No local AI model has been downloaded yet.\n\nTo use Airplane Mode:\n1. Go to Settings (gear icon)\n2. Find the Privacy Engine section\n3. Download a model\n\nOnce downloaded, Airplane Mode will work fully offline."
+          `${
+            isDeviceOnly(targetPersona)
+              ? `${targetPersona.name} only runs on your device, so your message was not sent anywhere. It needs a local AI model, and none is downloaded yet.`
+              : "No local AI model has been downloaded yet, so your message was not sent anywhere."
+          }\n\nTo fix this:\n1. Open Settings (gear icon)\n2. Go to the Models tab\n3. Download a local model\n\nAfter that it works fully offline.`
         );
       }
 
       const localModelId =
         passedModel?.provider === "ollama"
           ? passedModel.apiModelId
-          : settings.airplaneModeModel;
+          : settings.localModeModel;
 
       // Switch the active model in the Rust backend
       console.log(
@@ -1006,7 +816,11 @@ export function usePrivacyChat() {
       const endLocalGen = perfSpan("chat:ttft:local");
 
       // Check if persona has cloud delegation enabled
-      const useOrchestration = targetPersona?.enable_cloud_delegation === true;
+      const useOrchestration = allowsCloudDelegation(
+        settings.privacyMode,
+        targetPersona,
+        settings
+      );
       let response: string | undefined;
       let wasCloudAssisted = false;
       let lastErr: unknown;
@@ -1032,8 +846,11 @@ export function usePrivacyChat() {
         const { redactForCloud, rehydrateFromCloud } = await import(
           "@/services/cloud-redaction"
         );
-        const { redacted: safePrompt, mappings: orchMappings } =
-          await redactForCloud(fullPrompt);
+        const {
+          redacted: safePrompt,
+          mappings: orchMappings,
+          detectionRan,
+        } = await redactForCloud(fullPrompt);
 
         try {
           const result = await invoke<{
@@ -1044,11 +861,11 @@ export function usePrivacyChat() {
             localResponse: string;
           }>("orchestrated_generate", {
             prompt: safePrompt,
-            enableCloudDelegation: true,
+            enableCloudDelegation: detectionRan || !requiresDetection(targetPersona),
             cloudDelegationThreshold: targetPersona?.cloud_delegation_threshold ?? 0.5,
             apiKey: settings.nebiusApiKey || null,
             apiBaseUrl: settings.nebiusApiEndpoint || null,
-            cloudModel: targetPersona?.preferred_model_id || null,
+            cloudModel: useSettingsStore.getState().getTitleModel()?.apiModelId ?? null,
             redactionTerms,
           });
           // Rehydrate any stable tokens the model echoed back (no-op when none
@@ -1249,6 +1066,7 @@ export function usePrivacyChat() {
         conversationId: currentConversationId!,
         role: "assistant",
         content: `**Airplane Mode Error**\n\n${errMsg || "Failed to process locally. Go to Settings and download the Privacy Engine."}`,
+        privacyLevel: "local-only",
       });
 
       setPrivacyStatus({
@@ -1266,778 +1084,259 @@ export function usePrivacyChat() {
     }
   };
 
-  /**
-   * Execute the cloud send for a processed privacy request.
-   * Used by both sendWithPrivacy (for non-review paths) and approveAndSend (after review).
-   */
-  const executePrivacySend = async (
-    content: string,
-    processed: ProcessedChatRequest,
+  /** A legal-platform advisor can only use that platform's models, and vice versa. */
+  const modelForPersona = (targetPersona: any, model: any) => {
+    if (targetPersona?.preferred_backend !== "normattiva" || model?.provider === "normattiva") {
+      return model;
+    }
+    const { normattivaModels } = useSettingsStore.getState();
+    return (
+      normattivaModels.find((m) => m.isEnabled && m.id === targetPersona.preferredModelId) ??
+      normattivaModels.find((m) => m.isEnabled) ??
+      model
+    );
+  };
+
+  const reportFailure = (error: unknown, personaId?: string) => {
+    console.error("Cloud chat error:", error);
+    const message =
+      error instanceof Error
+        ? error.message
+        : typeof error === "string"
+          ? error
+          : "Failed to get response";
+    setLoading(false);
+    updateStreamingContent("");
+    addMessage(currentConversationId!, {
+      conversationId: currentConversationId!,
+      role: "assistant",
+      content: `Error: ${message}`,
+      personaId,
+    });
+    setPrivacyStatus({
+      mode: "idle",
+      icon: "❌",
+      label: "Error",
+      explanation: message,
+      hadFallback: false,
+    });
+  };
+
+  /** Refuse to send. Marked local-only so the refused text never becomes cloud history. */
+  const block = (reason: string, targetPersona: any) => {
+    setLoading(false);
+    addMessage(currentConversationId!, {
+      conversationId: currentConversationId!,
+      role: "assistant",
+      content: `**Not sent, to protect your privacy**\n\n${reason}`,
+      personaId: targetPersona?.id,
+      privacyLevel: "local-only",
+    });
+    setPrivacyStatus({
+      mode: "blocked",
+      icon: "🚫",
+      label: "Blocked",
+      explanation: reason,
+      hadFallback: false,
+    });
+  };
+
+  /** Put an already prepared (and, where needed, approved) payload on the wire. */
+  const streamPayload = async (
+    payload: CloudPayload,
     targetPersona: any,
     model: any,
-    promptOverride?: string,
-    glinerMappings?: Map<string, string>,
-    sendOpts?: { includeHistory?: boolean; includeCanvas?: boolean }
+    mode: EffectiveMode,
+    reviewed: boolean
   ) => {
     const startTime = Date.now();
-    const promptToSend = promptOverride ?? processed.prompt;
-    const endPreSend = perfSpan("chat:pre-send:privacy");
     let throttledStream: ThrottledUpdater | null = null;
-
     try {
-      // Build messages array
-      const messages: ChatMessage[] = [];
-
-      // -- Full-pipeline anonymization setup --
-      // When autoRedactAllContent is enabled, redact PII from context, history,
-      // canvas docs, and memories - not just the current user message.
-      const { autoRedactAllContent } = useSettingsStore.getState().settings;
-      const redactTerms =
-        selectActiveProfile(useUserContextStore.getState())
-          ?.customRedactTerms || [];
-      const allMappings = new Map<string, string>(glinerMappings ?? []);
-
-      const conversationForCache = getCurrentConversation();
-      const useGlinerCache = !conversationForCache?.isIncognito;
-
-      // T2 (pii-pipeline-v3): GLiNER NER pass for arbitrary cloud-bound content
-      // (history, context, memories, KB, canvas). Catches novel PII that was
-      // never persisted as a custom redaction term — the residual leak after v2.
-      const glinerPass = async (text: string): Promise<string> => {
-        if (!autoRedactAllContent || !text || text.trim().length < 3) return text;
-        const { sanitized, mappings: glinerMaps } =
-          await applyGlinerPiiRedaction(text, undefined, useGlinerCache);
-        for (const [k, v] of glinerMaps) {
-          allMappings.set(k, v);
-        }
-        return sanitized;
-      };
-
-      // GLiNER first (catches novel PII), then user-confirmed term-matching.
-      // Gated by autoRedactAllContent ONLY — GLiNER must run even when the user
-      // has zero custom redaction terms (that is precisely Gap 2).
-      const maybeRedact = async (text: string): Promise<string> => {
-        if (!autoRedactAllContent) return text;
-        let out = await glinerPass(text);
-        if (redactTerms.length > 0) {
-          const { anonymized, mappings: newMappings } = await redactText(
-            out,
-            redactTerms
-          );
-          for (const [k, v] of newMappings) {
-            allMappings.set(k, v);
-          }
-          out = anonymized;
-        }
-        return out;
-      };
-
-      // System prompt with privacy notice for attributes-only mode
-      if (targetPersona?.systemPrompt) {
-        let systemPrompt = targetPersona.systemPrompt;
-        if (processed.content_mode === "attributes_only") {
-          systemPrompt +=
-            "\n\n[Privacy Mode: User input has been converted to categorical attributes. No personal details are included.]";
-        }
-        messages.push({ role: "system", content: systemPrompt });
+      const messages = toChatMessages(payload);
+      const { mappings, taxGrounding } = payload;
+      const apiModelId =
+        model?.apiModelId ||
+        getEnabledModels().find((m) => m.provider !== "ollama")?.apiModelId;
+      if (!apiModelId) {
+        throw new Error("No cloud model is enabled. Pick one in Settings → Models.");
       }
 
-      // Tax-knowledge grounding: public concept text only, matched locally on
-      // the user's message. Skipped in attributes-only mode, whose contract is
-      // that nothing derived from the raw message reaches the cloud.
-      const taxGrounding =
-        processed.content_mode === "attributes_only"
-          ? null
-          : await getTaxGroundingContext(content, targetPersona);
-      if (taxGrounding) {
-        messages.push({ role: "system", content: taxGrounding.context });
-      }
+      const ttftStart = "chat:ttft:cloud:start";
+      perfMark(ttftStart);
+      let gotFirstChunk = false;
+      throttledStream = createThrottledUpdater(updateStreamingContent);
 
-      // Add contexts
-      const conversation = getCurrentConversation();
-      const activeContexts = contexts.filter((ctx) =>
-        conversation?.activeContextIds.includes(ctx.id)
+      const stream = pickCloudClient(targetPersona, model, settings).streamChatCompletion({
+        model: apiModelId,
+        messages,
+        temperature: targetPersona?.temperature ?? 0.7,
+        max_tokens: targetPersona?.maxTokens ?? 4096,
+      });
+
+      // Manual iteration: the generator's RETURN value carries citations, exact
+      // token usage and quota, which `for await` would discard.
+      let fullContent = "";
+      let result: Awaited<ReturnType<typeof stream.next>>;
+      while (!(result = await stream.next()).done) {
+        if (!gotFirstChunk) {
+          gotFirstChunk = true;
+          perfMeasure("chat:ttft:cloud", ttftStart);
+        }
+        fullContent += result.value;
+        throttledStream.push(
+          mappings.size > 0 ? computeSafeStreamingDisplay(fullContent, mappings) : fullContent
+        );
+      }
+      const usage = result.value as Exclude<typeof result.value, string> | undefined;
+      const xNormattiva: NormattivaExtension | undefined = usage?.xNormattiva;
+      const quota: RateLimitInfo | undefined = usage?.quota;
+
+      // Memory stores keep the placeholders, never the real values.
+      const redactedResponse = fullContent;
+      if (mappings.size > 0) fullContent = rehydrateFull(fullContent, mappings);
+      // Flush before finalizeStreaming, which reads the text from the store.
+      throttledStream.flushNow(fullContent);
+
+      await finalizeStreaming(
+        currentConversationId!,
+        model?.id || settings.defaultModelId,
+        usage?.inputTokens ??
+          Math.ceil(messages.reduce((sum, m) => sum + m.content.length, 0) / 4),
+        usage?.outputTokens ?? Math.ceil(fullContent.length / 4),
+        Date.now() - startTime,
+        targetPersona?.id,
+        {
+          ...(xNormattiva || quota
+            ? {
+                citations: xNormattiva?.citations,
+                costEstimateEur: xNormattiva?.cost_estimate_eur,
+                quota,
+              }
+            : {}),
+          ...(taxGrounding
+            ? {
+                consultedConceptIds: taxGrounding.consultedConceptIds,
+                consultedConcepts: taxGrounding.consultedConcepts,
+              }
+            : {}),
+        }
       );
-      if (activeContexts.length > 0) {
-        const contextParts = activeContexts.map(
-          async (ctx) => `## ${ctx.name}\n${await maybeRedact(ctx.content)}`
-        );
-        const contextContent = (await Promise.all(contextParts)).join("\n\n");
-        messages.push({
-          role: "system",
-          content: `Here is relevant personal context:\n\n${contextContent}`,
-        });
-      }
 
-      // Add memories if enabled
       if (settings.enableMemory) {
-        try {
-          let memoryTexts: string[] = [];
-          if (settings.useLocalMemory) {
-            const results = await invoke<Array<{text: string; relevance_score: number | null}>>('search_memories', {
-              query: content.trim(),
-              topK: 5,
-            });
-            memoryTexts = results.map(m => m.text);
-          } else if (settings.mem0ApiKey) {
-            const mem0Client = getMem0Client(settings.mem0ApiKey);
-            const memories = await mem0Client.searchMemories({
-              query: content.trim(),
-              limit: 5,
-            });
-            memoryTexts = memories.map(m => m.memory);
-          }
-          if (memoryTexts.length > 0) {
-            const formattedMemories = memoryTexts.map((m, i) => `${i + 1}. ${m}`).join('\n');
-            messages.push({
-              role: "system",
-              content: await maybeRedact(`Here are relevant memories about the user:\n\n${formattedMemories}`),
-            });
-          }
-        } catch (error) {
-          console.error("Failed to retrieve memories:", error);
-        }
-      }
-
-      // --- RAG Knowledge Base Retrieval ---
-      const personaKbIds = targetPersona?.knowledgeBaseIds || [];
-      if (personaKbIds.length > 0) {
-        try {
-          const kbChunks = await invoke<Array<{
-            text: string;
-            doc_id: string;
-            kb_id: string;
-            relevance_score: number | null;
-          }>>("search_knowledge", {
-            query: content,
-            kbIds: personaKbIds,
-            topK: 5,
-          });
-
-          if (kbChunks.length > 0) {
-            const kbContext = kbChunks
-              .map((chunk, i) => "[Source " + (i + 1) + "] " + chunk.text)
-              .join("\n\n");
-
-            const redactedKbContext = await maybeRedact(kbContext);
-
-            messages.push({
-              role: "system" as const,
-              content: "Relevant knowledge from your knowledge base:\n\n" + redactedKbContext + "\n\nUse this information to answer the user's question when relevant.",
-            });
-
-            console.log("[RAG] Retrieved " + kbChunks.length + " chunks from " + personaKbIds.length + " knowledge bases");
-          }
-        } catch (err) {
-          console.warn("[RAG] Knowledge retrieval failed:", err);
-          // Non-fatal - continue without RAG context
-        }
-      }
-
-      // Add conversation history (default: include unless explicitly excluded)
-      if (sendOpts?.includeHistory !== false) {
-        const history = withoutCurrentMessage(getCurrentMessages(), content);
-        if (!autoRedactAllContent) {
-          // Redaction off — push history unchanged (behavior preserved).
-          for (const msg of history) {
-            messages.push({ role: msg.role, content: msg.content });
-          }
-        } else {
-          // T2: GLiNER NER per message. The Rust GLiNER backend is
-          // mutex-serialized, so calls run sequentially — cap GLiNER to the most
-          // recent GLINER_HISTORY_LIMIT messages to bound latency on long
-          // conversations. Older messages are still covered by the term-matching
-          // batch below (their novel PII was auto-persisted as terms when they
-          // were recent).
-          const GLINER_HISTORY_LIMIT = 12;
-          const glinerStart = Math.max(0, history.length - GLINER_HISTORY_LIMIT);
-          const glinedContents: string[] = [];
-          for (let h = 0; h < history.length; h++) {
-            glinedContents.push(
-              h >= glinerStart
-                ? await glinerPass(history[h].content)
-                : history[h].content
-            );
-          }
-          // T3 (pii-pipeline-v3): collapse the per-message redact_text loop into
-          // a single redact_messages_command batch call for the term pass.
-          if (redactTerms.length > 0) {
-            try {
-              const batch = await invoke<{
-                messages: string[];
-                mappings: Record<string, string>;
-                redaction_count: number;
-              }>("redact_messages_command", {
-                messages: glinedContents,
-                terms: redactTerms.map((t) => ({
-                  label: t.label,
-                  value: t.value,
-                  replacement: t.replacement,
-                })),
-              });
-              for (const [k, v] of Object.entries(batch.mappings)) {
-                allMappings.set(k, v);
-              }
-              history.forEach((msg, i) => {
-                messages.push({
-                  role: msg.role,
-                  content: batch.messages[i] ?? glinedContents[i],
-                });
-              });
-            } catch (err) {
-              // Rust batch command unavailable — fall back to per-message term
-              // redaction so history is still scrubbed.
-              console.warn(
-                "redact_messages_command unavailable, falling back to per-message redactText:",
-                err
-              );
-              for (let i = 0; i < history.length; i++) {
-                const { anonymized, mappings: termMaps } = await redactText(
-                  glinedContents[i],
-                  redactTerms
-                );
-                for (const [k, v] of termMaps) {
-                  allMappings.set(k, v);
-                }
-                messages.push({
-                  role: history[i].role,
-                  content: anonymized,
-                });
-              }
-            }
-          } else {
-            // GLiNER only (no custom terms) — push GLiNER-sanitized contents.
-            history.forEach((msg, i) => {
-              messages.push({ role: msg.role, content: glinedContents[i] });
-            });
-          }
-        }
-      }
-
-      // Add canvas documents from this conversation and its project (default: include unless explicitly excluded)
-      if (sendOpts?.includeCanvas !== false) {
-        try {
-          const { useCanvasStore } = await import("@/stores/canvas");
-          const convId = currentConversationId;
-          if (convId) {
-            const canvasState = useCanvasStore.getState();
-            const convDocs = canvasState.getDocumentsByConversation(convId);
-            // Also include all docs from the project this conversation belongs to
-            const projectId = getCurrentConversation()?.projectId;
-            const projectDocs = projectId
-              ? canvasState.getDocumentsByProject(projectId)
-              : [];
-            // Merge, deduplicate by id
-            const seen = new Set<string>();
-            const canvasDocs = [...convDocs, ...projectDocs].filter((d) => {
-              if (seen.has(d.id)) return false;
-              seen.add(d.id);
-              return true;
-            });
-            if (canvasDocs.length > 0) {
-              const canvasParts = canvasDocs.map(
-                  async (doc) =>
-                    `## Canvas: ${doc.title}\n${await maybeRedact(doc.content)}`
-                );
-              const canvasContent = (await Promise.all(canvasParts)).join("\n\n");
-              messages.push({
-                role: "system",
-                content: `The following documents are available as project context:\n\n${canvasContent}`,
-              });
-            }
-          }
-        } catch (e) {
-          // canvas store unavailable — skip silently
-        }
-      }
-
-      // Add the prompt to send (may be edited by user during review)
-      messages.push({ role: "user", content: promptToSend });
-
-      // Stream from appropriate backend
-      if (processed.backend === "ollama") {
-        endPreSend();
-        const endOllama = perfSpan("chat:ttft:local");
-        const { invoke } = await import("@tauri-apps/api/core");
-        const response = await invoke<string>("ollama_generate", {
-          prompt: promptToSend,
-          model: processed.model || "mistral:7b-instruct-q5_K_M",
-        });
-        endOllama();
-
-        const latencyMs = Date.now() - startTime;
-        updateStreamingContent(response);
-
-        finalizeStreaming(
-          currentConversationId!,
-          model?.id || settings.defaultModelId,
-          Math.ceil(promptToSend.length / 4),
-          Math.ceil(response.length / 4),
-          latencyMs,
-          targetPersona?.id
-        );
-      } else {
-        endPreSend();
-        const ttftStart = "chat:ttft:privacy:start";
-        perfMark(ttftStart);
-        let gotFirstChunk = false;
-        throttledStream = createThrottledUpdater(updateStreamingContent);
-
-        const client = pickCloudClient(targetPersona, model, settings);
-        const stream = client.streamChatCompletion({
-          model:
-            model?.apiModelId ||
-            getEnabledModels().find((m) => m.provider !== "ollama")
-              ?.apiModelId ||
-            getEnabledModels()[0]?.apiModelId ||
-            "",
-          messages,
-          temperature: targetPersona?.temperature ?? 0.7,
-          max_tokens: targetPersona?.maxTokens ?? 4096,
-        });
-
-        let fullContent = "";
-        let xNormattiva: NormattivaExtension | undefined;
-        let streamInputTokens: number | undefined;
-        let streamOutputTokens: number | undefined;
-        let streamQuota: RateLimitInfo | undefined;
-        // Manual iteration so we capture the generator's RETURN value (x_normattiva
-        // citations/cost + exact token usage + quota); `for await` discards it.
-        while (true) {
-          const next = await stream.next();
-          if (next.done) {
-            xNormattiva = next.value?.xNormattiva;
-            streamInputTokens = next.value?.inputTokens;
-            streamOutputTokens = next.value?.outputTokens;
-            streamQuota = next.value?.quota;
-            break;
-          }
-          if (!gotFirstChunk) {
-            gotFirstChunk = true;
-            perfMeasure("chat:ttft:privacy", ttftStart);
-          }
-          fullContent += next.value;
-          // Rehydrate streamed content safely (holds back trailing partial `[...` tokens)
-          const displayed =
-            allMappings.size > 0
-              ? computeSafeStreamingDisplay(fullContent, allMappings)
-              : fullContent;
-          throttledStream.push(displayed);
-        }
-
-        // Capture the redacted (tokenized) response BEFORE rehydration so memory
-        // stores (incl. cloud mem0) keep tokens, never raw PII.
-        const redactedResponse = fullContent;
-        // Rehydrate final content (for display + local conversation) using all mappings.
-        if (allMappings.size > 0) {
-          fullContent = rehydrateFull(fullContent, allMappings);
-        }
-        // Flush synchronously before finalizeStreaming so the store has the full text.
-        throttledStream.flushNow(fullContent);
-
-        const latencyMs = Date.now() - startTime;
-        // B2a: prefer the platform's exact token counts (from the stream usage chunk);
-        // fall back to a char/4 estimate only when the platform didn't emit usage.
-        const inputTokens =
-          streamInputTokens ??
-          Math.ceil(messages.reduce((sum, m) => sum + m.content.length, 0) / 4);
-        const outputTokens = streamOutputTokens ?? Math.ceil(fullContent.length / 4);
-
-        finalizeStreaming(
-          currentConversationId!,
-          model?.id || settings.defaultModelId,
-          inputTokens,
-          outputTokens,
-          latencyMs,
-          targetPersona?.id,
-          {
-            ...(xNormattiva || streamQuota
-              ? {
-                  citations: xNormattiva?.citations,
-                  costEstimateEur: xNormattiva?.cost_estimate_eur,
-                  quota: streamQuota,
-                }
-              : {}),
-            ...(taxGrounding
-              ? {
-                  consultedConceptIds: taxGrounding.consultedConceptIds,
-                  consultedConcepts: taxGrounding.consultedConcepts,
-                }
-              : {}),
-          }
-        );
-
-        // Store memories if enabled
-        if (settings.enableMemory) {
-          if (settings.useLocalMemory) {
-            invoke('add_memory', {
-              text: promptToSend,
+        const turns = [
+          { role: "user" as const, content: messageText(payload) },
+          { role: "assistant" as const, content: redactedResponse },
+        ];
+        if (settings.useLocalMemory) {
+          for (const t of turns) {
+            invoke("add_memory", {
+              text: t.content,
               conversationId: currentConversationId,
-              role: 'user',
-            }).catch(() => {}); // non-blocking
-            invoke('add_memory', {
-              text: redactedResponse,
-              conversationId: currentConversationId,
-              role: 'assistant',
-            }).catch(() => {}); // non-blocking
-          } else if (settings.mem0ApiKey) {
-            try {
-              const mem0Client = getMem0Client(settings.mem0ApiKey);
-              await mem0Client.addMemories({
-                messages: [
-                  { role: "user", content: promptToSend },
-                  { role: "assistant", content: redactedResponse },
-                ],
-              });
-            } catch (error) {
-              console.error("Failed to store memories:", error);
-            }
+              role: t.role,
+            }).catch(() => {});
           }
+        } else if (settings.mem0ApiKey && !reviewed) {
+          // The user approved a request to the AI provider, not to mem0.
+          getMem0Client(settings.mem0ApiKey)
+            .addMemories({ messages: turns })
+            .catch((error) => console.error("Failed to store memories:", error));
         }
       }
 
-      // Auto-generate project summary every 5 messages (non-blocking)
-      void maybeGenerateProjectSummary(currentConversationId!, settings, model);
+      if (allowsBackgroundCloud(mode, settings)) {
+        void maybeGenerateProjectSummary(currentConversationId!, settings, model, targetPersona);
+      }
 
-      // Reset privacy status
       setPrivacyStatus({
         mode: "idle",
         icon: "✓",
         label: "Complete",
-        explanation: "Message sent with privacy protection",
+        explanation: payload.detectionRan
+          ? "Message sent after removing personal data"
+          : "Message sent. Only known terms were removed: Privacy Shield is not installed.",
         hadFallback: false,
       });
     } catch (error) {
       throttledStream?.cancel();
-      console.error("Privacy chat error:", error);
-      setLoading(false);
-      updateStreamingContent("");
-
-      addMessage(currentConversationId!, {
-        conversationId: currentConversationId!,
-        role: "assistant",
-        content: `Error: ${error instanceof Error ? error.message : "Failed to get response"}`,
-      });
-
-      setPrivacyStatus({
-        mode: "idle",
-        icon: "❌",
-        label: "Error",
-        explanation:
-          error instanceof Error
-            ? error.message
-            : typeof error === "string"
-              ? error
-              : "Unknown error",
-        hadFallback: false,
-      });
+      reportFailure(error, targetPersona?.id);
     }
   };
 
-  /**
-   * Send with privacy-first processing
-   */
-  const sendWithPrivacy = async (
+  /** Prepare a cloud send: redact, apply the advisor's rules, review if needed. */
+  const sendToCloud = async (
     content: string,
     targetPersona: any,
-    model: any
+    model: any,
+    mode: EffectiveMode
   ) => {
+    const endPreSend = perfSpan(`chat:pre-send:${mode}`);
     try {
-      // Step 0: Apply GLiNER PII detection to redact personal data before any cloud sends
-      const useGlinerCache = !getCurrentConversation()?.isIncognito;
-      const {
-        sanitized: glinerSanitized,
-        mappings: glinerMappings,
-        entityCount: glinerEntityCount,
-      } = await applyGlinerPiiRedaction(
+      const willReview = (detectionRan: boolean) => needsReview(mode, settings, detectionRan);
+      let payload = await buildCloudPayload({
         content,
-        setLastDetectedEntities,
-        useGlinerCache
-      );
-
-      if (glinerEntityCount > 0) {
-        console.log(
-          `GLiNER detected ${glinerEntityCount} PII entities, text redacted before privacy processing`
-        );
+        persona: targetPersona,
+        conversation: getCurrentConversation(),
+        history: getCurrentMessages(),
+        contexts,
+        settings,
+        willReview,
+      });
+      if (payload.detectedEntities.length > 0) {
+        setLastDetectedEntities(payload.detectedEntities);
       }
-
-      // Apply PII vault entries (user-confirmed redactions)
       const { usePiiVaultStore } = await import("@/stores/piiVault");
-      const vaultEntries = usePiiVaultStore.getState().entries;
-      let textAfterGliner = glinerEntityCount > 0 ? glinerSanitized : content;
-      if (vaultEntries.length > 0) {
-        // NORTH STAR: a vault value must get the SAME stable token as every other
-        // path (redactForCloud, the egress backstop, sendDirect). Tokenize via the
-        // SHARED registry (ensureRedactTermsBatch).
-        const { useUserContextStore } = await import("@/stores/userContext");
-        const tokens = useUserContextStore
-          .getState()
-          .ensureRedactTermsBatch(
-            vaultEntries.map((e) => ({ label: e.category, value: e.text }))
-          );
-        const vaultTerms = vaultEntries.map((e, i) => ({
-          label: e.category,
-          value: e.text,
-          replacement: tokens[i],
-        }));
-        const { sanitized: vaultSanitized, mappings: vaultMappings } =
-          await applyCustomRedaction(textAfterGliner, vaultTerms);
-        textAfterGliner = vaultSanitized;
-        for (const [placeholder, original] of vaultMappings) {
-          glinerMappings.set(placeholder, original);
-        }
-        if (vaultMappings.size > 0) {
-          console.log(`PII vault applied ${vaultMappings.size} term(s)`);
-          // Increment use counts for applied vault entries
-          vaultMappings.forEach((original) => {
-            const entry = vaultEntries.find((e) => e.text === original);
-            if (entry) usePiiVaultStore.getState().incrementUseCount(entry.id);
-          });
+      const redactedValues = new Set(payload.mappings.values());
+      for (const entry of usePiiVaultStore.getState().entries) {
+        if (redactedValues.has(entry.text)) {
+          usePiiVaultStore.getState().incrementUseCount(entry.id);
         }
       }
 
-      // Apply custom redaction terms from user profile
-      const customTerms = activeUserProfile?.customRedactTerms || [];
-      if (customTerms.length > 0) {
-        const { sanitized: customSanitized, mappings: customMappings } =
-          await applyCustomRedaction(textAfterGliner, customTerms);
-        textAfterGliner = customSanitized;
-        // Merge custom mappings into GLiNER mappings for rehydration
-        for (const [placeholder, original] of customMappings) {
-          glinerMappings.set(placeholder, original);
-        }
-        if (customMappings.size > 0) {
-          console.log(
-            `Custom redaction applied ${customMappings.size} term(s)`
-          );
-        }
-      }
-
-      // Use the sanitized content for the rest of the pipeline
-      const contentForProcessing = textAfterGliner;
-
-      // Step 1: Process with privacy routing
-      const processed = await processChatWithPrivacy(
-        contentForProcessing,
-        targetPersona
-      );
-
-      // Update privacy status based on decision
-      updatePrivacyStatusFromProcessed(processed);
-
-      // Step 2: Check if blocked
-      if (!processed.is_safe) {
-        setLoading(false);
-        addMessage(currentConversationId!, {
-          conversationId: currentConversationId!,
-          role: "assistant",
-          content: `**Privacy Protection Active**\n\n${processed.info || "Request blocked due to privacy requirements."}\n\nThis persona requires privacy features that are currently unavailable. Please download the privacy engine in Settings or adjust persona settings.`,
-          personaId: targetPersona?.id,
-        });
+      if (requiresDetection(targetPersona) && !payload.detectionRan) {
+        block(
+          `${targetPersona.name} only sends a message after checking it for personal data, and that check could not run.\n\nOpen **Settings → Privacy & Local → Privacy Guard** and download a model, then send your message again.`,
+          targetPersona
+        );
         return;
       }
 
-      // Step 3: Check if this needs user review before cloud send
-      // alwaysReviewBeforeSend wins over skipCloudReview ("trust cloud
-      // provider"): the user explicitly asked to see every cloud send.
-      const needsReview =
-        settings.alwaysReviewBeforeSend ||
-        (!settings.skipCloudReview &&
-          (processed.content_mode === "attributes_only" ||
-            processed.backend === "hybrid"));
-
-      if (needsReview) {
-        // Build comprehensive PII report covering ALL content sources
-        const categoryMap = new Map<string, number>();
-        const sourceCounts: PiiContentSourceCount[] = [];
-
-        // 1. Current message redactions (GLiNER + PII Vault + Privacy Shield)
-        const currentMsgRedactions = glinerMappings.size;
-        if (currentMsgRedactions > 0) {
-          const currentLabel: string[] = [];
-          if (glinerEntityCount > 0) currentLabel.push("GLiNER");
-          if (vaultEntries.length > 0) currentLabel.push("PII Vault");
-          if (customTerms.length > 0) currentLabel.push("Privacy Shield");
-          sourceCounts.push({
-            source: `Current message${currentLabel.length > 0 ? ` (${currentLabel.join(", ")})` : ""}`,
-            redactionCount: currentMsgRedactions,
-          });
-        }
-
-        // Count current-message redaction categories. GLiNER detections now use
-        // the profile-wide stable term replacements, so map each replacement
-        // back to its term label (fall back to the legacy [PII_X] form).
-        const profileTerms = activeUserProfile?.customRedactTerms || [];
-        for (const [placeholder] of glinerMappings) {
-          let cat: string | null = null;
-          const term = profileTerms.find((t) => t.replacement === placeholder);
-          if (term) {
-            cat = term.label;
-          } else {
-            const match =
-              placeholder.match(/\[PII_(.+?)_\d+\]/) ||
-              placeholder.match(/\[PII_(\w+)\]/);
-            if (match) cat = match[1].replace(/_/g, " ");
-          }
-          if (cat) categoryMap.set(cat, (categoryMap.get(cat) || 0) + 1);
-        }
-
-        // 2. Dry-run redactText on other content sources (when autoRedactAllContent is on)
-        const { autoRedactAllContent } = useSettingsStore.getState().settings;
-        const dryRunRedactTerms = activeUserProfile?.customRedactTerms || [];
-
-        if (autoRedactAllContent && dryRunRedactTerms.length > 0) {
-          // History
-          const history = getCurrentMessages();
-          let historyRedactions = 0;
-          for (const msg of history) {
-            const { mappings } = await redactText(msg.content, dryRunRedactTerms);
-            historyRedactions += mappings.size;
-            for (const [, v] of mappings) {
-              const matchedTerm = dryRunRedactTerms.find((t) => t.value === v);
-              if (matchedTerm) {
-                categoryMap.set(
-                  matchedTerm.label,
-                  (categoryMap.get(matchedTerm.label) || 0) + 1
-                );
-              }
-            }
-          }
-          if (historyRedactions > 0) {
-            sourceCounts.push({ source: "History", redactionCount: historyRedactions });
-          }
-
-          // Contexts
-          const conversation = getCurrentConversation();
-          const activeContexts = contexts.filter((ctx) =>
-            conversation?.activeContextIds.includes(ctx.id)
+      let processed: ProcessedChatRequest = {
+        prompt: messageText(payload),
+        backend: "nebius",
+        is_safe: true,
+        content_mode: "full_text",
+      };
+      if (mode === "hybrid") {
+        processed = await processChatWithPrivacy(messageText(payload), targetPersona);
+        if (!processed.is_safe) {
+          block(
+            `${processed.info || "This advisor's privacy requirements can't be met right now."}\n\nDownload a local model in **Settings → Models**, or change this advisor's privacy settings.`,
+            targetPersona
           );
-          let contextRedactions = 0;
-          for (const ctx of activeContexts) {
-            const { mappings } = await redactText(ctx.content, dryRunRedactTerms);
-            contextRedactions += mappings.size;
-            for (const [, v] of mappings) {
-              const matchedTerm = dryRunRedactTerms.find((t) => t.value === v);
-              if (matchedTerm) {
-                categoryMap.set(
-                  matchedTerm.label,
-                  (categoryMap.get(matchedTerm.label) || 0) + 1
-                );
-              }
-            }
-          }
-          if (contextRedactions > 0) {
-            sourceCounts.push({ source: "Context", redactionCount: contextRedactions });
-          }
-
-          // Memories
-          if (settings.enableMemory) {
-            try {
-              let memText = "";
-              if (settings.useLocalMemory) {
-                const results = await invoke<Array<{text: string; relevance_score: number | null}>>('search_memories', {
-                  query: content.trim(),
-                  topK: 5,
-                });
-                if (results.length > 0) {
-                  memText = results.map((m, i) => `${i + 1}. ${m.text}`).join('\n');
-                  memText = `Here are relevant memories about the user:\n\n${memText}`;
-                }
-              } else if (settings.mem0ApiKey) {
-                const mem0Client = getMem0Client(settings.mem0ApiKey);
-                const memories = await mem0Client.searchMemories({
-                  query: content.trim(),
-                  limit: 5,
-                });
-                if (memories.length > 0) {
-                  memText = formatMemoriesAsContext(memories);
-                }
-              }
-              if (memText) {
-                const { mappings } = await redactText(memText, dryRunRedactTerms);
-                if (mappings.size > 0) {
-                  sourceCounts.push({ source: "Memories", redactionCount: mappings.size });
-                  for (const [, v] of mappings) {
-                    const matchedTerm = dryRunRedactTerms.find((t) => t.value === v);
-                    if (matchedTerm) {
-                      categoryMap.set(
-                        matchedTerm.label,
-                        (categoryMap.get(matchedTerm.label) || 0) + 1
-                      );
-                    }
-                  }
-                }
-              }
-            } catch {
-              // memory preview failed silently
-            }
-          }
-
-          // Canvas documents
-          try {
-            const { useCanvasStore } = await import("@/stores/canvas");
-            const convId = currentConversationId;
-            if (convId) {
-              const canvasState = useCanvasStore.getState();
-              const convDocs = canvasState.getDocumentsByConversation(convId);
-              const projectId = getCurrentConversation()?.projectId;
-              const projectDocs = projectId
-                ? canvasState.getDocumentsByProject(projectId)
-                : [];
-              const allDocs = [
-                ...convDocs,
-                ...projectDocs.filter(
-                  (pd) => !convDocs.some((cd) => cd.id === pd.id)
-                ),
-              ];
-              let canvasRedactions = 0;
-              for (const doc of allDocs) {
-                const { mappings } = await redactText(doc.content, dryRunRedactTerms);
-                canvasRedactions += mappings.size;
-                for (const [, v] of mappings) {
-                  const matchedTerm = dryRunRedactTerms.find((t) => t.value === v);
-                  if (matchedTerm) {
-                    categoryMap.set(
-                      matchedTerm.label,
-                      (categoryMap.get(matchedTerm.label) || 0) + 1
-                    );
-                  }
-                }
-              }
-              if (canvasRedactions > 0) {
-                sourceCounts.push({ source: "Canvas", redactionCount: canvasRedactions });
-              }
-            }
-          } catch {
-            // canvas preview failed silently
-          }
+          return;
         }
+        payload = withMessage(payload, processed.prompt);
+        if (processed.content_mode === "attributes_only") {
+          payload = {
+            ...payload,
+            taxGrounding: null,
+            sections: payload.sections
+              .filter((s) => s.kind !== "tax")
+              .map((s) =>
+                s.kind === "instructions"
+                  ? {
+                      ...s,
+                      content: `${s.content}\n\n[Privacy Mode: User input has been converted to categorical attributes. No personal details are included.]`,
+                    }
+                  : s
+              ),
+          };
+        }
+      }
+      endPreSend();
 
-        const totalRedactions = sourceCounts.reduce(
-          (sum, s) => sum + s.redactionCount,
-          0
-        );
-        const piiReport: PiiReport | undefined =
-          totalRedactions > 0
-            ? {
-                totalRedactions,
-                categories: Array.from(categoryMap.entries()).map(
-                  ([label, count]) => ({ label, count })
-                ),
-                contentSources: sourceCounts,
-              }
-            : undefined;
-
-        // Pause for user review — set pending state
-        setPendingReview({
-          originalMessage: content,
-          processedPrompt: processed.prompt,
-          processed,
-          targetPersona,
-          model,
-          glinerMappings: glinerMappings.size > 0 ? glinerMappings : undefined,
-          piiReport,
-        });
+      if (willReview(payload.detectionRan)) {
+        setPendingReview({ originalMessage: content, payload, processed, targetPersona, model });
         setPrivacyStatus({
           mode: "pending_review",
           icon: "👁",
@@ -2050,79 +1349,34 @@ export function usePrivacyChat() {
         return;
       }
 
-      // Step 4: No review needed — send immediately
-      await executePrivacySend(
-        content,
-        processed,
-        targetPersona,
-        model,
-        undefined,
-        glinerMappings
-      );
+      showCloudStatus(processed, payload.detectionRan);
+      await streamPayload(payload, targetPersona, model, mode, false);
     } catch (error) {
-      console.error("Privacy chat error:", error);
-      setLoading(false);
-      updateStreamingContent("");
-
-      addMessage(currentConversationId!, {
-        conversationId: currentConversationId!,
-        role: "assistant",
-        content: `Error: ${error instanceof Error ? error.message : "Failed to get response"}`,
-      });
-
-      setPrivacyStatus({
-        mode: "idle",
-        icon: "❌",
-        label: "Error",
-        explanation:
-          error instanceof Error
-            ? error.message
-            : typeof error === "string"
-              ? error
-              : "Unknown error",
-        hadFallback: false,
-      });
+      reportFailure(error, targetPersona?.id);
     }
   };
 
-  /**
-   * Approve a pending review and send to cloud (optionally with edited prompt and context opts)
-   */
+  /** Send a reviewed message, optionally with an edited text or fewer sections. */
   const approveAndSend = useCallback(
-    async (
-      editedPrompt?: string,
-      sendOpts?: { includeHistory?: boolean; includeCanvas?: boolean }
-    ) => {
+    async (editedPrompt?: string, excluded: SectionKind[] = []) => {
       if (!pendingReview) return;
-
-      const {
-        originalMessage,
-        processedPrompt,
-        processed,
-        targetPersona,
-        model,
-        glinerMappings,
-      } = pendingReview;
-      const promptToSend = editedPrompt ?? processedPrompt;
+      const { processed, targetPersona, model } = pendingReview;
+      let payload = withoutSections(pendingReview.payload, excluded);
+      if (editedPrompt !== undefined) payload = withMessage(payload, editedPrompt);
 
       setPendingReview(null);
       setLoading(true);
       updateStreamingContent("");
-
-      // Restore the privacy status from the processed result
-      updatePrivacyStatusFromProcessed(processed);
-
-      await executePrivacySend(
-        originalMessage,
-        processed,
+      showCloudStatus(processed, payload.detectionRan);
+      await streamPayload(
+        payload,
         targetPersona,
         model,
-        promptToSend,
-        glinerMappings,
-        sendOpts
+        getEffectiveMode(settings.privacyMode, targetPersona, model),
+        true
       );
     },
-    [pendingReview, setLoading, updateStreamingContent]
+    [pendingReview, settings, setLoading, updateStreamingContent]
   );
 
   /**
@@ -2150,344 +1404,30 @@ export function usePrivacyChat() {
     return original;
   }, [pendingReview, currentConversationId, getCurrentMessages, deleteMessage]);
 
-  /**
-   * Send directly without privacy processing (for non-privacy personas)
-   */
-  const sendDirect = async (
-    content: string,
-    targetPersona: any,
-    model: any
-  ) => {
-    setPrivacyStatus({
-      mode: "direct",
-      icon: "⚡",
-      label: "Direct",
-      explanation: "Standard cloud processing",
-      hadFallback: false,
-    });
-
-    const startTime = Date.now();
-    const endPreSend = perfSpan("chat:pre-send:direct");
-    let throttledStream: ThrottledUpdater | null = null;
-
-    // Apply custom redaction terms even in direct mode
-    const customTerms = activeUserProfile?.customRedactTerms || [];
-    let contentToSend = content;
-    let directMappings = new Map<string, string>();
-    if (customTerms.length > 0) {
-      const { sanitized, mappings } = await applyCustomRedaction(
-        content,
-        customTerms
-      );
-      contentToSend = sanitized;
-      directMappings = mappings;
-      if (mappings.size > 0) {
-        console.log(
-          `Custom redaction (direct mode) applied ${mappings.size} term(s)`
-        );
-      }
-    }
-
-    // Full-pipeline anonymization for direct mode
-    const { autoRedactAllContent } = useSettingsStore.getState().settings;
-    const directRedactTerms =
-      selectActiveProfile(useUserContextStore.getState())?.customRedactTerms ||
-      [];
-    const maybeRedactDirect = async (text: string): Promise<string> => {
-      if (!autoRedactAllContent || directRedactTerms.length === 0) return text;
-      const { anonymized, mappings: newMappings } = await redactText(
-        text,
-        directRedactTerms
-      );
-      for (const [k, v] of newMappings) {
-        directMappings.set(k, v);
-      }
-      return anonymized;
-    };
-
-    try {
-      const messages: ChatMessage[] = [];
-
-      if (targetPersona?.systemPrompt) {
-        messages.push({ role: "system", content: targetPersona.systemPrompt });
-      }
-
-      // Tax-knowledge grounding (public concept text, matched locally).
-      const taxGrounding = await getTaxGroundingContext(content, targetPersona);
-      if (taxGrounding) {
-        messages.push({ role: "system", content: taxGrounding.context });
-      }
-
-      const conversation = getCurrentConversation();
-      const activeContexts = contexts.filter((ctx) =>
-        conversation?.activeContextIds.includes(ctx.id)
-      );
-      if (activeContexts.length > 0) {
-        const contextParts = activeContexts.map(
-          async (ctx) => `## ${ctx.name}\n${await maybeRedactDirect(ctx.content)}`
-        );
-        const contextContent = (await Promise.all(contextParts)).join("\n\n");
-        messages.push({
-          role: "system",
-          content: `Here is relevant personal context:\n\n${contextContent}`,
-        });
-      }
-
-      if (settings.enableMemory) {
-        try {
-          let memoryTexts: string[] = [];
-          if (settings.useLocalMemory) {
-            const results = await invoke<Array<{text: string; relevance_score: number | null}>>('search_memories', {
-              query: content.trim(),
-              topK: 5,
-            });
-            memoryTexts = results.map(m => m.text);
-          } else if (settings.mem0ApiKey) {
-            const mem0Client = getMem0Client(settings.mem0ApiKey);
-            const memories = await mem0Client.searchMemories({
-              query: content.trim(),
-              limit: 5,
-            });
-            memoryTexts = memories.map(m => m.memory);
-          }
-          if (memoryTexts.length > 0) {
-            const formattedMemories = memoryTexts.map((m, i) => `${i + 1}. ${m}`).join('\n');
-            messages.push({
-              role: "system",
-              content: await maybeRedactDirect(`Here are relevant memories about the user:\n\n${formattedMemories}`),
-            });
-          }
-        } catch (error) {
-          console.error("Failed to retrieve memories:", error);
-        }
-      }
-
-      // --- RAG Knowledge Base Retrieval ---
-      const directPersonaKbIds = targetPersona?.knowledgeBaseIds || [];
-      if (directPersonaKbIds.length > 0) {
-        try {
-          const kbChunks = await invoke<Array<{
-            text: string;
-            doc_id: string;
-            kb_id: string;
-            relevance_score: number | null;
-          }>>("search_knowledge", {
-            query: content,
-            kbIds: directPersonaKbIds,
-            topK: 5,
-          });
-
-          if (kbChunks.length > 0) {
-            const kbContext = kbChunks
-              .map((chunk, i) => "[Source " + (i + 1) + "] " + chunk.text)
-              .join("\n\n");
-
-            const redactedKbContext = await maybeRedactDirect(kbContext);
-
-            messages.push({
-              role: "system" as const,
-              content: "Relevant knowledge from your knowledge base:\n\n" + redactedKbContext + "\n\nUse this information to answer the user's question when relevant.",
-            });
-
-            console.log("[RAG] Retrieved " + kbChunks.length + " chunks from " + directPersonaKbIds.length + " knowledge bases");
-          }
-        } catch (err) {
-          console.warn("[RAG] Knowledge retrieval failed:", err);
-          // Non-fatal - continue without RAG context
-        }
-      }
-
-      const history = withoutCurrentMessage(getCurrentMessages(), content);
-      for (const msg of history) {
-        messages.push({
-          role: msg.role,
-          content: await maybeRedactDirect(msg.content),
-        });
-      }
-
-      // Route the current message through the canonical cloud redactor (GLiNER
-      // + profile-wide terms) so no raw PII leaves the machine even in "direct"
-      // mode, and the same value maps to its stable registry token everywhere.
-      const { redactForCloud } = await import("@/services/cloud-redaction");
-      const { redacted: redactedMessage, mappings: directMsgMappings } =
-        await redactForCloud(contentToSend.trim());
-      for (const [k, v] of directMsgMappings) directMappings.set(k, v);
-      messages.push({ role: "user", content: redactedMessage });
-
-      endPreSend();
-      const ttftStart = "chat:ttft:direct:start";
-      perfMark(ttftStart);
-      let gotFirstChunk = false;
-      throttledStream = createThrottledUpdater(updateStreamingContent);
-
-      const client = pickCloudClient(targetPersona, model, settings);
-      const stream = client.streamChatCompletion({
-        model: model?.apiModelId || "Qwen/Qwen3-32B-fast",
-        messages,
-        temperature: targetPersona?.temperature ?? 0.7,
-        max_tokens: targetPersona?.maxTokens ?? 2000,
-      });
-
-      let fullContent = "";
-      let xNormattiva: NormattivaExtension | undefined;
-      let streamInputTokens: number | undefined;
-      let streamOutputTokens: number | undefined;
-      let streamQuota: RateLimitInfo | undefined;
-      // Manual iteration to capture the generator RETURN (x_normattiva + exact usage + quota).
-      while (true) {
-        const next = await stream.next();
-        if (next.done) {
-          xNormattiva = next.value?.xNormattiva;
-          streamInputTokens = next.value?.inputTokens;
-          streamOutputTokens = next.value?.outputTokens;
-          streamQuota = next.value?.quota;
-          break;
-        }
-        if (!gotFirstChunk) {
-          gotFirstChunk = true;
-          perfMeasure("chat:ttft:direct", ttftStart);
-        }
-        fullContent += next.value;
-        const displayed =
-          directMappings.size > 0
-            ? computeSafeStreamingDisplay(fullContent, directMappings)
-            : fullContent;
-        throttledStream.push(displayed);
-      }
-
-      // Capture the redacted (tokenized) response BEFORE rehydration so memory
-      // stores (incl. cloud mem0) keep tokens, never raw PII.
-      const redactedResponse = fullContent;
-      // Rehydrate final content
-      if (directMappings.size > 0) {
-        fullContent = rehydrateFull(fullContent, directMappings);
-      }
-      throttledStream.flushNow(fullContent);
-
-      const latencyMs = Date.now() - startTime;
-      // B2a: prefer the platform's exact token counts (from the stream usage chunk);
-      // fall back to a char/4 estimate only when the platform didn't emit usage.
-      const inputTokens =
-        streamInputTokens ??
-        Math.ceil(messages.reduce((sum, m) => sum + m.content.length, 0) / 4);
-      const outputTokens = streamOutputTokens ?? Math.ceil(fullContent.length / 4);
-
-      finalizeStreaming(
-        currentConversationId!,
-        model?.id || settings.defaultModelId,
-        inputTokens,
-        outputTokens,
-        latencyMs,
-        targetPersona?.id,
-        {
-          ...(xNormattiva || streamQuota
-            ? {
-                citations: xNormattiva?.citations,
-                costEstimateEur: xNormattiva?.cost_estimate_eur,
-                quota: streamQuota,
-              }
-            : {}),
-          ...(taxGrounding
-            ? {
-                consultedConceptIds: taxGrounding.consultedConceptIds,
-                consultedConcepts: taxGrounding.consultedConcepts,
-              }
-            : {}),
-        }
-      );
-
-      if (settings.enableMemory) {
-        // Store tokenized text in memory — keeps the invariant (cloud mem0 never
-        // sees raw PII) and matches executePrivacySend's redacted-memory pattern.
-        if (settings.useLocalMemory) {
-          invoke('add_memory', {
-            text: redactedMessage,
-            conversationId: currentConversationId,
-            role: 'user',
-          }).catch(() => {}); // non-blocking
-          invoke('add_memory', {
-            text: redactedResponse,
-            conversationId: currentConversationId,
-            role: 'assistant',
-          }).catch(() => {}); // non-blocking
-        } else if (settings.mem0ApiKey) {
-          try {
-            const mem0Client = getMem0Client(settings.mem0ApiKey);
-            await mem0Client.addMemories({
-              messages: [
-                { role: "user", content: redactedMessage },
-                { role: "assistant", content: redactedResponse },
-              ],
-            });
-          } catch (error) {
-            console.error("Failed to store memories:", error);
-          }
-        }
-      }
-
-      setPrivacyStatus({
-        mode: "idle",
-        icon: "✓",
-        label: "Complete",
-        explanation: "Message sent",
-        hadFallback: false,
-      });
-    } catch (error) {
-      throttledStream?.cancel();
-      console.error("Chat error:", error);
-      setLoading(false);
-      updateStreamingContent("");
-
-      addMessage(currentConversationId!, {
-        conversationId: currentConversationId!,
-        role: "assistant",
-        content: `Error: ${error instanceof Error ? error.message : "Failed to get response"}`,
-      });
-    }
-  };
-
-  const updatePrivacyStatusFromProcessed = (
-    processed: ProcessedChatRequest
-  ) => {
-    if (!processed.is_safe) {
-      setPrivacyStatus({
-        mode: "blocked",
-        icon: "🚫",
-        label: "Blocked",
-        explanation: processed.info || "Privacy requirements cannot be met",
-        hadFallback: false,
-      });
-    } else if (processed.content_mode === "attributes_only") {
+  const showCloudStatus = (processed: ProcessedChatRequest, detectionRan: boolean) => {
+    if (processed.content_mode === "attributes_only") {
       setPrivacyStatus({
         mode: "attributes_only",
         icon: "🔒",
         label: "Max Privacy",
         explanation: `${processed.attributes_count || 0} attributes extracted, no full text sent`,
         attributesCount: processed.attributes_count,
-        hadFallback: processed.info?.includes("Fallback") || false,
-      });
-    } else if (processed.backend === "ollama") {
-      setPrivacyStatus({
-        mode: "local",
-        icon: "🔒",
-        label: "Local Only",
-        explanation: "All processing on your machine",
         hadFallback: false,
       });
-    } else if (processed.backend === "hybrid") {
+    } else if (detectionRan) {
       setPrivacyStatus({
         mode: "anonymized",
         icon: "🔐",
         label: "Anonymized",
-        explanation: "PII removed before cloud processing",
-        hadFallback: processed.info?.includes("Fallback") || false,
+        explanation: "Personal data removed before sending to the cloud",
+        hadFallback: false,
       });
     } else {
       setPrivacyStatus({
         mode: "direct",
         icon: "⚡",
         label: "Direct",
-        explanation: "Standard cloud processing",
+        explanation: "Only known terms are removed: Privacy Shield is not installed",
         hadFallback: false,
       });
     }

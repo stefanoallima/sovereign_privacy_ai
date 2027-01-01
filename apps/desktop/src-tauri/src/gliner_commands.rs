@@ -80,14 +80,15 @@ pub async fn detect_pii_with_gliner(
         guard.as_ref().ok_or(UNAVAILABLE)?.clone()
     };
     info!("Detecting PII with GLiNER (text length: {} chars)", text.len());
-    backend
+    let found = backend
         .detect_pii(
             &text,
             confidence_threshold,
             enabled_labels,
             use_cache.unwrap_or(true),
         )
-        .await
+        .await?;
+    Ok(crate::gliner::to_utf16_positions(&text, found))
 }
 
 /// Clear the in-memory GLiNER entity cache (e.g., when switching user profiles).

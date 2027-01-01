@@ -1,3 +1,4 @@
+import { FOLLOW_DEFAULT_MODEL } from "@/stores/settings";
 import { useState } from 'react';
 import { FolderOpen, Folder, MessageSquare, FileText, ChevronRight, Plus, MessageCirclePlus } from 'lucide-react';
 import { useChatStore, useCanvasStore } from '@/stores';
@@ -34,7 +35,7 @@ export function ProjectExplorer() {
 
   const handleNewChatInProject = async (projectId: string) => {
     const personaId = selectedPersonaId || 'psychologist';
-    const convId = await createConversation(personaId, 'Qwen/Qwen3-235B-A22B', projectId);
+    const convId = await createConversation(personaId, FOLLOW_DEFAULT_MODEL, projectId);
     // Expand the project so the new chat is visible
     setExpanded(prev => new Set(prev).add(projectId));
     if (convId) selectConversation(convId as string);

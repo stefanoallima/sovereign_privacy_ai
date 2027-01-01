@@ -22,7 +22,7 @@ export const BRAND_DEFAULTS: Record<Brand, BrandDefaults> = {
     defaultPersonaId: "general-assistant",
     defaultCloudBackend: "nebius",
     defaultApiEndpoint: "",
-    defaultModelId: "deepseek-ai/DeepSeek-V3",
+    defaultModelId: "minimax-m3.1-flash",
     hideWizard: false,
     hideOllama: false,
     hideLocalModelSelector: false,

@@ -7,8 +7,11 @@ import {
   useRef,
   useState,
 } from "react";
-import { Lock, Send, Settings2, ShieldCheck, Zap } from "lucide-react";
+import { Lock, Send, ShieldCheck, Zap } from "lucide-react";
 import { useSettingsStore } from "@/stores";
+import { getEffectiveMode, isDeviceOnly } from "@/services/chat-routing";
+import { BRAND } from "@/config/branding";
+import { BRAND_DEFAULTS } from "@/config/defaults";
 import type { PrivacyStatus } from "@/hooks/usePrivacyChat";
 import type { FileAttachment, Persona } from "@/types";
 import { AttachmentButton } from "./AttachmentButton";
@@ -25,7 +28,7 @@ interface ChatComposerProps {
   onAttachmentError: (msg: string) => void;
   isLoading: boolean;
   hasPendingReview: boolean;
-  activePrivacyMode: "local" | "hybrid" | "cloud" | "custom";
+  activePrivacyMode: "local" | "hybrid" | "cloud";
   onPrivacyModeSelect: (mode: "local" | "hybrid" | "cloud") => void;
   privacyStatus: PrivacyStatus;
   customTermsCount: number;
@@ -35,9 +38,7 @@ interface ChatComposerProps {
 }
 
 function getPrivacyIcon(p: Persona): string {
-  if (p.preferred_backend === "ollama") return "🔒";
-  if (p.preferred_backend === "hybrid" || p.enable_local_anonymizer) return "🔐";
-  return "⚡";
+  return { local: "🔒", hybrid: "🔐", cloud: "⚡" }[getEffectiveMode("cloud", p)];
 }
 
 /**
@@ -335,6 +336,8 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(
         },
       ];
     }, [localModeModel, hybridModeModel, cloudModeModel]);
+    // The legal build talks to one cloud service only, so there is nothing to choose.
+    const visiblePills = BRAND_DEFAULTS[BRAND].hideOllama ? [] : pillItems;
 
     return (
       <>
@@ -416,26 +419,35 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(
             className="absolute -top-4 left-4 z-10 flex items-center gap-1.5"
             data-tour="model-selector"
           >
-            {pillItems.map(({ mode, icon: Icon, label, activeCls, modelLabel }) => {
+            {visiblePills.map(({ mode, icon: Icon, label, activeCls, modelLabel }) => {
               const isActive = activePrivacyMode === mode;
-              const isDimmed = activePrivacyMode === "custom";
+              // The advisor sets the minimum; a less private mode would do nothing.
+              const unavailable =
+                !!currentPersona && getEffectiveMode(mode, currentPersona) !== mode;
               return (
                 <button
                   key={mode}
                   onClick={() => onPrivacyModeSelect(mode)}
+                  disabled={unavailable}
+                  aria-pressed={isActive}
+                  data-testid={`privacy-pill-${mode}`}
                   className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold shadow-sm active:scale-[0.97] ${
                     isActive
                       ? activeCls
-                      : isDimmed
-                        ? "border-[hsl(var(--border)/0.3)] bg-[hsl(var(--card)/0.5)] text-[hsl(var(--muted-foreground)/0.4)] hover:text-[hsl(var(--muted-foreground))]"
+                      : unavailable
+                        ? "border-[hsl(var(--border)/0.3)] bg-[hsl(var(--card)/0.5)] text-[hsl(var(--muted-foreground)/0.4)] cursor-not-allowed"
                         : "border-[hsl(var(--border)/0.5)] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:border-[hsl(var(--ring)/0.4)] hover:shadow-md"
                   }`}
                   title={
-                    mode === "local"
+                    unavailable
+                      ? isDeviceOnly(currentPersona)
+                        ? `${currentPersona?.name} only runs on your device`
+                        : `${currentPersona?.name} always removes personal data before the cloud`
+                      : mode === "local"
                       ? "All processing on your device — maximum privacy"
                       : mode === "hybrid"
                         ? "PII redacted locally, then sent to cloud LLM"
-                        : "Direct to cloud API — fastest"
+                        : "Sent to the cloud API without a review step — fastest"
                   }
                 >
                   <Icon className="h-3.5 w-3.5" />
@@ -446,12 +458,6 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(
                 </button>
               );
             })}
-            {activePrivacyMode === "custom" && (
-              <span className="flex items-center gap-1.5 rounded-lg border-2 border-[hsl(var(--violet)/0.4)] bg-[hsl(var(--violet)/0.1)] text-[hsl(var(--violet))] px-3 py-1.5 text-xs font-semibold shadow-sm privacy-pill-active">
-                <Settings2 className="h-3.5 w-3.5" />
-                <span className="leading-none">Custom</span>
-              </span>
-            )}
           </div>
 
           <div className="flex flex-col">
@@ -556,12 +562,12 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(
 
         <p className="mt-4 text-center text-[11px] text-[hsl(var(--muted-foreground)/0.5)]">
           {activePrivacyMode === "local"
-            ? "🔒 Local — all data stays on your machine"
+            ? isDeviceOnly(currentPersona)
+              ? `🔒 ${currentPersona?.name} runs only on your device`
+              : "🔒 Local — all data stays on your machine"
             : activePrivacyMode === "hybrid"
-              ? "🛡️ Hybrid — PII redacted locally, then cloud LLM"
-              : activePrivacyMode === "custom"
-                ? "⚙️ Custom — persona-specific routing"
-                : "⚡ Cloud — direct to Nebius"}
+              ? "🛡️ Hybrid — personal data removed here, then sent to the cloud"
+              : "⚡ Cloud — sent to your cloud AI provider"}
           {customTermsCount > 0 && (
             <span className="text-pink-500">
               {" "}

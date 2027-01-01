@@ -61,7 +61,11 @@ export function SupportChat({ isOpen, onClose }: SupportChatProps) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[hsl(var(--foreground)/0.15)] animate-fade-in">
-      <div className="relative flex flex-col w-full max-w-lg h-[85vh] max-h-[700px] mx-4 bg-[hsl(var(--card))] rounded-3xl shadow-2xl border border-[hsl(var(--border)/0.5)] overflow-hidden">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Support"
+        className="relative flex flex-col w-full max-w-lg h-[85vh] max-h-[700px] mx-4 bg-[hsl(var(--card))] rounded-3xl shadow-2xl border border-[hsl(var(--border)/0.5)] overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-[hsl(var(--border)/0.5)]">
           <div className="flex items-center gap-3">
@@ -75,6 +79,7 @@ export function SupportChat({ isOpen, onClose }: SupportChatProps) {
           </div>
           <button
             onClick={handleClose}
+            aria-label="Close support"
             className="flex h-8 w-8 items-center justify-center rounded-lg hover:bg-[hsl(var(--secondary))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] transition-all"
           >
             <X className="h-4 w-4" />
@@ -92,7 +97,7 @@ export function SupportChat({ isOpen, onClose }: SupportChatProps) {
               <div className="rounded-2xl rounded-tl-md bg-[hsl(var(--secondary))] px-4 py-3 text-sm max-w-[85%]">
                 <p>Hi! I'm your support assistant. Describe any issue you're having and I'll try to help.</p>
                 <p className="mt-2 text-[hsl(var(--muted-foreground))] text-xs">
-                  If I can't resolve it, I'll generate a report you can send to our team.
+                  If I can't resolve it, I'll prepare a report you can post on our GitHub page.
                 </p>
               </div>
             </div>
@@ -158,7 +163,10 @@ export function SupportChat({ isOpen, onClose }: SupportChatProps) {
 
               <div className="flex items-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))]">
                 <Lock className="h-3 w-3" />
-                <span>No personal data included</span>
+                <span>
+                  GitHub issues are public. Check that nothing personal is left in this text. You can
+                  still edit it on GitHub before posting.
+                </span>
               </div>
 
               {error && (
@@ -174,7 +182,7 @@ export function SupportChat({ isOpen, onClose }: SupportChatProps) {
                   {isLoading ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
                   ) : (
-                    'Send to Development Team'
+                    'Continue on GitHub'
                   )}
                 </button>
                 <button
@@ -190,16 +198,17 @@ export function SupportChat({ isOpen, onClose }: SupportChatProps) {
           {/* Submitted Confirmation */}
           {phase === 'submitted' && (
             <div className="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-6 text-center space-y-3">
-              <div className="text-2xl">Report sent!</div>
+              <div className="text-2xl">Finish on GitHub</div>
               <p className="text-sm text-[hsl(var(--muted-foreground))]">
-                Thank you for helping us improve Sovereign AI.
+                Your browser opened with the report filled in. It is only sent when you submit it there (a
+                free GitHub account is needed).
               </p>
               {issueUrl && (
                 <button
                   onClick={() => openUrl(issueUrl)}
                   className="inline-flex items-center gap-1.5 text-sm text-[hsl(var(--primary))] hover:underline"
                 >
-                  View on GitHub
+                  Open it again
                   <ExternalLink className="h-3.5 w-3.5" />
                 </button>
               )}
@@ -220,11 +229,13 @@ export function SupportChat({ isOpen, onClose }: SupportChatProps) {
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder="Describe your issue..."
+                aria-label="Describe your issue"
                 disabled={isLoading}
                 className="flex-1 rounded-xl border border-[hsl(var(--border)/0.5)] bg-[hsl(var(--background)/0.5)] px-4 py-2.5 text-sm placeholder:text-[hsl(var(--muted-foreground)/0.5)] focus:bg-[hsl(var(--background))] focus:border-[hsl(var(--ring)/0.5)] focus:outline-none transition-all disabled:opacity-50"
               />
               <button
                 onClick={handleSend}
+                aria-label="Send"
                 disabled={!input.trim() || isLoading}
                 className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] hover:opacity-90 transition-opacity disabled:opacity-30"
               >

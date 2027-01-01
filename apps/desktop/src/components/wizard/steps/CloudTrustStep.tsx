@@ -121,7 +121,7 @@ export function CloudTrustStep() {
         </p>
         <button
           type="button"
-          onClick={() => openExternal("https://ailocalmind.com/docs/zero-data-retention")}
+          onClick={() => openExternal("https://sovereign-ai-app.netlify.app/docs/zero-data-retention/")}
           className="flex items-center gap-1.5 text-xs font-medium text-[hsl(var(--primary))] hover:underline"
         >
           <ExternalLink className="h-3 w-3" />

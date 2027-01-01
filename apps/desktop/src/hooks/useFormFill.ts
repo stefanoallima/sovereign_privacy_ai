@@ -98,6 +98,7 @@ export function useFormFill() {
         title: 'Filled: ' + filename,
         content: previewContent,
         conversationId,
+        localOnly: true,
       });
 
       // Store the canvas doc ID on the form fill record
