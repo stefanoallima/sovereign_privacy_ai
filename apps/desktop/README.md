@@ -87,6 +87,7 @@ cargo test backend_routing::tests     # Routing logic
 - **Qwen3 1.7B** — Fast local inference, ~1.5 GB (recommended)
 - Qwen3 4B — Better quality, ~3 GB
 - Qwen3 8B — High quality, ~5 GB
+- Qwen4 35B — Strongest, ~37 GB (64 GB RAM)
 - Qwen3 0.6B — Ultra-light, ~600 MB
 
 ### Cloud Mode (Nebius Token Factory)

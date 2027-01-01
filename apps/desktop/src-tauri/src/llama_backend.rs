@@ -7,7 +7,7 @@ use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend as LlamaBackendInit;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{AddBos, LlamaModel, Special};
+use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use log::info;
@@ -88,13 +88,6 @@ pub fn local_model_registry() -> Vec<LocalModelInfo> {
             is_downloaded: false,
             local_path: None,
         },
-        // NOTE: Qwen3.5 uses a novel SSM+attention hybrid architecture ('qwen35')
-        // that is NOT yet supported by llama-cpp-2 v0.1.x. Disabled until crate update.
-        // LocalModelInfo {
-        //     id: "qwen3.5-4b".into(),
-        //     name: "Qwen3.5 4B (Recommended)".into(),
-        //     ...
-        // },
         LocalModelInfo {
             id: "gemma4-e2b".into(),
             name: "Gemma 4 E2B (Compact)".into(),
@@ -129,6 +122,19 @@ pub fn local_model_registry() -> Vec<LocalModelInfo> {
             size_bytes: 5_030_000_000,
             ctx_size: 16384,
             description: "Best quality. Needs ~7 GB RAM. Slower on CPU.".into(),
+            speed_tier: "slow".into(),
+            intelligence_tier: "very-high".into(),
+            is_downloaded: false,
+            local_path: None,
+        },
+        LocalModelInfo {
+            id: "qwen4-35b".into(),
+            name: "Qwen4 35B (Workstation)".into(),
+            filename: "Qwen4-35B-A3B-Q4_K_M.gguf".into(),
+            url: "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-Q4_K_M.gguf".into(),
+            size_bytes: 37_308_182_816,
+            ctx_size: 32768,
+            description: "Strongest local model, for powerful computers. Needs 64 GB RAM and 40 GB of disk.".into(),
             speed_tier: "slow".into(),
             intelligence_tier: "very-high".into(),
             is_downloaded: false,
@@ -615,18 +621,9 @@ fn spawn_inference_worker(
                                     continue 'req_loop;
                                 }
 
-                                let raw_tokens = match model.str_to_token(&req.prompt, AddBos::Always) {
-                                    Ok(t) => t,
-                                    Err(e) => {
-                                        let _ = req.reply.send(Err(
-                                            InferenceError::InferenceFailed(format!(
-                                                "Tokenization failed: {}",
-                                                e
-                                            )),
-                                        ));
-                                        continue 'req_loop;
-                                    }
-                                };
+                                // Adds a start token only if the model wants one.
+                                let raw_tokens =
+                                    model.vocab().tokenize(req.prompt.as_bytes(), true, true);
 
                                 let needed_ctx = raw_tokens.len().saturating_add(256);
                                 if needed_ctx > active_ctx as usize && active_ctx < spec.max_ctx_size {
@@ -793,7 +790,7 @@ fn execute_generation(
     let mut tokens_since_flush: usize = 0;
     let mut last_flush = Instant::now();
     let mut n_cur = token_count as i32;
-    let eos_token = model.token_eos();
+    let eos_token = model.vocab().eos();
     let default_max = max_gen_tokens(ctx_size);
     let capped = match max_tokens_cap {
         Some(cap) => default_max.min(cap),
@@ -817,14 +814,12 @@ fn execute_generation(
         let token = sampler.sample(ctx, -1);
         sampler.accept(token);
 
-        if token == eos_token || model.is_eog_token(token) {
+        if token == eos_token || model.vocab().is_eog(token) {
             eprintln!("[llama] stop token at position {}", token_idx);
             break;
         }
 
-        let bytes = model.token_to_bytes(token, Special::Tokenize).map_err(|e| {
-            InferenceError::InferenceFailed(format!("Token to bytes failed: {}", e))
-        })?;
+        let bytes = model.vocab().token_to_piece(token, true, None);
 
         output_bytes.extend_from_slice(&bytes);
         if on_token.is_some() {
@@ -1071,6 +1066,7 @@ impl LlamaCppBackend {
 
         let url = info.url.clone();
         let expected_size = info.size_bytes;
+        let sha256 = known_sha256(model_id);
         let progress = self.download_progress.clone();
         let path_clone = path.clone();
 
@@ -1078,59 +1074,10 @@ impl LlamaCppBackend {
         progress.store(0, Ordering::Relaxed);
 
         tokio::task::spawn_blocking(move || -> Result<(), InferenceError> {
-            let client = reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(7200))
-                .build()
-                .map_err(|e| InferenceError::DownloadFailed(format!("HTTP client error: {}", e)))?;
-
-            let response = client
-                .get(&url)
-                .send()
-                .map_err(|e| InferenceError::DownloadFailed(format!("Download request failed: {}", e)))?;
-
-            if !response.status().is_success() {
-                return Err(InferenceError::DownloadFailed(format!(
-                    "HTTP {} from {}",
-                    response.status(),
-                    url
-                )));
-            }
-
-            let total_size = response.content_length().unwrap_or(expected_size);
-            let mut downloaded: u64 = 0;
-
-            let temp_path = path_clone.with_extension("gguf.downloading");
-            let mut file = std::fs::File::create(&temp_path).map_err(|e| {
-                InferenceError::DownloadFailed(format!("Failed to create temp file: {}", e))
-            })?;
-
-            let mut hasher = Sha256::new();
-            let mut reader = std::io::BufReader::new(response);
-            let mut buf = [0u8; 65536];
-
-            loop {
-                use std::io::Read;
-                let n = reader
-                    .read(&mut buf)
-                    .map_err(|e| InferenceError::DownloadFailed(format!("Read error: {}", e)))?;
-                if n == 0 {
-                    break;
-                }
-                use std::io::Write;
-                file.write_all(&buf[..n])
-                    .map_err(|e| InferenceError::DownloadFailed(format!("Write error: {}", e)))?;
-                hasher.update(&buf[..n]);
-                downloaded += n as u64;
-                let pct = ((downloaded as f64 / total_size as f64) * 100.0).min(99.0) as u8;
-                progress.store(pct, Ordering::Relaxed);
-            }
-
-            let result = format!("{:x}", hasher.finalize());
-            info!("Model SHA-256: {} (informational)", result);
-
-            std::fs::rename(&temp_path, &path_clone).map_err(|e| {
-                InferenceError::DownloadFailed(format!("Failed to rename temp file: {}", e))
-            })?;
+            download_resumable(&url, expected_size, sha256, &path_clone, |pct| {
+                progress.store(pct, Ordering::Relaxed)
+            })
+            .map_err(InferenceError::DownloadFailed)?;
 
             progress.store(100, Ordering::Relaxed);
             info!("Model download complete: {}", path_clone.display());
@@ -1346,6 +1293,117 @@ impl LlamaCppBackend {
             .await?;
         Ok(res.full_text)
     }
+}
+
+/// Published checksums. Models without one are checked by size only.
+fn known_sha256(model_id: &str) -> Option<&'static str> {
+    match model_id {
+        "qwen4-35b" => Some("e460b427a02773d2efb8f7c267460763333991ef46fb7e6db632894f7a2da3e7"),
+        _ => None,
+    }
+}
+
+/// Download `url` to `dest`, which appears only once the file is complete. What was
+/// already downloaded is kept after a failure, and the next attempt continues there.
+fn download_resumable(
+    url: &str,
+    expected_size: u64,
+    sha256: Option<&str>,
+    dest: &Path,
+    progress: impl Fn(u8),
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    // Two downloads adding to the same partial file would corrupt it.
+    static DOWNLOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _only_one = match DOWNLOADING.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err("Another model is already downloading.".into())
+        }
+    };
+    let part = dest.with_extension("gguf.downloading");
+    let have = part.metadata().map(|m| m.len()).unwrap_or(0);
+
+    // The limit covers the whole download, so allow for slow connections.
+    let limit = Duration::from_secs(7200.max(expected_size / 500_000));
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(limit)
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let mut request = client.get(url);
+    if have > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
+    }
+    let mut response = request
+        .send()
+        .map_err(|e| format!("Download request failed: {e}"))?;
+    if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        // The partial file doesn't belong to this download. Start again next time.
+        let _ = std::fs::remove_file(&part);
+        return Err("The partial download was unusable and was removed. Please try again.".into());
+    }
+    if !response.status().is_success() {
+        return Err(format!("HTTP {} from {}", response.status(), url));
+    }
+    let resumed = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    let mut done = if resumed { have } else { 0 };
+    let remaining = response.content_length();
+    let total = remaining.map_or(expected_size.max(1), |n| n + done);
+
+    let folder = dest.parent().ok_or("Bad download path")?;
+    if let Ok(free) = fs4::available_space(folder) {
+        // A partial file that is about to be overwritten gives its space back.
+        let free = if resumed { free } else { free + have };
+        let needed = total.saturating_sub(done) + 1_000_000_000;
+        if free < needed {
+            return Err(format!(
+                "Not enough disk space: {:.0} GB needed, {:.0} GB free.",
+                needed as f64 / 1e9,
+                free as f64 / 1e9
+            ));
+        }
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    if resumed {
+        options.append(true);
+    } else {
+        options.write(true).create(true).truncate(true);
+    }
+    let mut file = options
+        .open(&part)
+        .map_err(|e| format!("Failed to create temp file: {e}"))?;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = response
+            .read(&mut buf)
+            .map_err(|e| format!("Download interrupted, try again to continue: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("Write error: {e}"))?;
+        done += n as u64;
+        progress((done as f64 / total as f64 * 100.0).min(99.0) as u8);
+    }
+    file.sync_all().map_err(|e| format!("Write error: {e}"))?;
+    drop(file);
+    if remaining.is_some() && done != total {
+        return Err("Download interrupted, try again to continue.".into());
+    }
+    if let Some(expected) = sha256 {
+        let mut file = std::fs::File::open(&part).map_err(|e| e.to_string())?;
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut file, &mut hasher).map_err(|e| e.to_string())?;
+        drop(file);
+        if format!("{:x}", hasher.finalize()) != expected {
+            let _ = std::fs::remove_file(&part);
+            return Err("The downloaded file was damaged and was removed. Please try again.".into());
+        }
+    }
+    std::fs::rename(&part, dest).map_err(|e| format!("Failed to rename temp file: {e}"))
 }
 
 /// Extract the first complete JSON object from text
@@ -1585,6 +1643,128 @@ mod tests {
         let backend = LlamaCppBackend::new().unwrap();
         let path = backend.model_path("test.gguf");
         assert!(path.to_string_lossy().contains("test.gguf"));
+    }
+
+    /// Runs a model that is already downloaded: a question, a follow-up, then JSON.
+    /// Choose it with LLAMA_TEST_MODEL (default qwen3-1.7b); set
+    /// AILOCALMIND_GPU_LAYERS=0 to keep it on the CPU.
+    #[tokio::test]
+    #[ignore]
+    async fn real_model_answers_and_follows_up() {
+        let id = std::env::var("LLAMA_TEST_MODEL").unwrap_or_else(|_| "qwen3-1.7b".into());
+        let (system, think) = if id.starts_with("qwen4") {
+            ("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n", "<think></think>")
+        } else {
+            ("", "<think>\n\n</think>\n\n")
+        };
+        let ask = |history: &str, q: &str| {
+            format!("{history}<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n{think}")
+        };
+        let backend = LlamaCppBackend::new().unwrap();
+        backend.set_active_model(&id).await.unwrap();
+
+        let first = ask(
+            &format!("{system}<|im_start|>system\nAnswer in one short sentence.<|im_end|>\n"),
+            "What is the capital of Italy?",
+        );
+        let a = backend.generate(&first, &id).await.unwrap();
+        println!("first ({:.1} tok/s): {a}", backend.last_gen_speed_tps());
+        assert!(a.contains("Rome"), "{a}");
+
+        let second = ask(&format!("{first}{a}<|im_end|>\n"), "And of France?");
+        let b = backend.generate(&second, &id).await.unwrap();
+        println!("second ({:.1} tok/s): {b}", backend.last_gen_speed_tps());
+        assert!(b.contains("Paris"), "{b}");
+
+        let json = backend
+            .generate_json(&ask(system, "Return only JSON: an object whose key city is Rome."))
+            .await
+            .unwrap();
+        println!("json: {json}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap()["city"], "Rome");
+    }
+
+    /// Serves `body` once with Range support, closing early after `cut` bytes if set.
+    fn serve(body: Vec<u8>, cut: Option<usize>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/m.gguf", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            let from: usize = head
+                .split("range: bytes=")
+                .nth(1)
+                .and_then(|r| r.split('-').next())
+                .map_or(0, |v| v.parse().unwrap());
+            let status = if from > 0 { "206 Partial Content" } else { "200 OK" };
+            let rest = &body[from..];
+            write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n", rest.len()).unwrap();
+            s.write_all(&rest[..cut.unwrap_or(rest.len())]).unwrap();
+        });
+        url
+    }
+
+    #[test]
+    fn download_continues_after_an_interruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.gguf");
+        let body: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+
+        let sha = format!("{:x}", Sha256::digest(&body));
+        let get = |cut, sha: &str| {
+            download_resumable(&serve(body.clone(), cut), 0, Some(sha), &dest, |_| {})
+        };
+
+        assert!(get(Some(40_000), &sha).is_err());
+        assert!(!dest.exists());
+        let part = dir.path().join("m.gguf.downloading");
+        assert_eq!(part.metadata().unwrap().len(), 40_000);
+
+        get(None, &sha).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert!(!part.exists());
+
+        // A damaged file is never installed or resumed.
+        std::fs::remove_file(&dest).unwrap();
+        assert!(get(None, "0000").is_err());
+        assert!(!dest.exists() && !part.exists());
+    }
+
+    /// Checks that this llama.cpp knows a model's architecture and tokenizer without
+    /// downloading the weights. GGUF_HEADER is a file with the first ~42 MB of the
+    /// model, and GGUF_SIZE its full size.
+    #[test]
+    #[ignore]
+    fn reads_model_header_and_tokenizer() {
+        let header = std::fs::read(std::env::var("GGUF_HEADER").unwrap()).unwrap();
+        let size: u64 = std::env::var("GGUF_SIZE").unwrap().parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("header.gguf");
+        std::fs::write(&path, header).unwrap();
+        // Sparse, so the missing weights take no disk space.
+        #[cfg(windows)]
+        assert!(std::process::Command::new("fsutil")
+            .args(["sparse", "setflag"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(size).unwrap();
+        drop(file);
+
+        let backend = LLAMA_BACKEND.get_or_init(|| LlamaBackendInit::init().unwrap());
+        let params = LlamaModelParams::default().with_vocab_only(true);
+        let model = LlamaModel::load_from_file(backend, &path, &params).unwrap();
+        let tokens = model
+            .vocab()
+            .tokenize(b"<|im_start|>assistant\n<think></think>", true, true);
+        println!("vocab {}, prompt tokens {tokens:?}", model.n_vocab());
+        // Every marker is one special token, and no start token was added.
+        assert_eq!(tokens.len(), 5, "{tokens:?}");
     }
 
     #[test]

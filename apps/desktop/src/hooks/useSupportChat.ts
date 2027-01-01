@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useSettingsStore } from '@/stores';
+import { localTemplate } from '@/services/local-template';
 import { redactForCloud } from '@/services/cloud-redaction';
 
 interface SupportMessage {
@@ -145,12 +146,11 @@ export function useSupportChat() {
       const allMessages = [...messages, userMsg];
       const recent = allMessages.slice(-4);
 
-      let prompt = `<|im_start|>system\n${SUPPORT_SYSTEM_PROMPT}<|im_end|>\n`;
-      for (const msg of recent) {
-        const role = msg.role === 'user' ? 'user' : 'assistant';
-        prompt += `<|im_start|>${role}\n${msg.content}<|im_end|>\n`;
-      }
-      prompt += `<|im_start|>assistant\n`;
+      const modelId = useSettingsStore.getState().settings.localModeModel;
+      const template = localTemplate(modelId);
+      let prompt = template.start + template.message('system', SUPPORT_SYSTEM_PROMPT);
+      for (const msg of recent.slice(0, -1)) prompt += template.message(msg.role, msg.content);
+      prompt += template.ask(userMsg.content);
 
       // Check if local model is available
       const isAvailable = await invoke<boolean>('ollama_is_available');
@@ -166,7 +166,7 @@ export function useSupportChat() {
 
       const response = await invoke<string>('ollama_generate', {
         prompt,
-        model: useSettingsStore.getState().settings.localModeModel,
+        model: modelId,
       });
 
       const cleaned = stripThinkTags(response);
@@ -201,19 +201,21 @@ export function useSupportChat() {
         .map(m => `${m.role}: ${m.content}`)
         .join('\n');
 
-      const reportPrompt = `<|im_start|>system
-You are a support bot. Summarize the following support conversation into a structured report.
+      const template = localTemplate(useSettingsStore.getState().settings.localModeModel);
+      const reportPrompt =
+        template.start +
+        template.message(
+          'system',
+          `You are a support bot. Summarize the following support conversation into a structured report.
 Format your response EXACTLY as:
 TYPE: bug or feature
 TITLE: one-line title
 SUMMARY: 2-3 sentence summary of the issue
 STEPS: numbered steps to reproduce (if bug) or description (if feature)
 
-NEVER include any personal information, names, addresses, or financial data.<|im_end|>
-<|im_start|>user
-${conversationText}<|im_end|>
-<|im_start|>assistant
-`;
+NEVER include any personal information, names, addresses, or financial data.`
+        ) +
+        template.ask(conversationText);
 
       const response = await invoke<string>('ollama_generate', {
         prompt: reportPrompt,

@@ -149,8 +149,9 @@ pub fn recommended_gpu_layers(gpu: &GpuInfo, model_size_bytes: u64) -> u32 {
         // Full offload
         999 // llama.cpp treats large values as "all layers"
     } else {
-        // Partial offload — roughly proportional
-        let ratio = available_vram_mb as f64 / estimated_vram_usage_mb as f64;
+        // Partial offload. Each layer needs its full share of the file, so a large
+        // model must not be planned with the optimistic estimate above.
+        let ratio = available_vram_mb as f64 / model_size_mb as f64;
         let layers = (ratio * 35.0) as u32; // ~35 layers for typical model
         layers.max(1) // At least 1 layer on GPU
     }
@@ -159,6 +160,19 @@ pub fn recommended_gpu_layers(gpu: &GpuInfo, model_size_bytes: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_far_larger_than_the_gpu_still_fits() {
+        let gpu = GpuInfo {
+            available: true,
+            vram_mb: 6144,
+            name: "RTX 2060".into(),
+            backend: "cuda".into(),
+        };
+        let size: u64 = 37_308_182_816;
+        let layers = recommended_gpu_layers(&gpu, size) as u64;
+        assert!(layers > 0 && layers * (size / 41) < 6144 * 1024 * 1024);
+    }
 
     #[test]
     fn test_detect_gpu_returns_info() {
