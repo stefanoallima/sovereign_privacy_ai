@@ -120,6 +120,8 @@ export function PromptReviewPanel({
     withheld.historyTurns > 0 &&
       `${plural(withheld.historyTurns, "earlier message")} from local-only chat`,
     withheld.canvasDocs > 0 && `${plural(withheld.canvasDocs, "document")} made on this device`,
+    withheld.unchecked > 0 &&
+      `${plural(withheld.unchecked, "older item")} (too much text to check for personal data)`,
     withheld.cloudMemory && "a search of your mem0 cloud memories",
   ].filter(Boolean);
 
