@@ -28,6 +28,7 @@ interface CanvasStore {
     content: string;
     projectId?: string;
     conversationId?: string;
+    localOnly?: boolean;
   }) => Promise<string>;
   updateDocument: (id: string, updates: Partial<Pick<CanvasDocument, 'title' | 'content' | 'projectId'>>) => Promise<void>;
   /** Move all canvas documents that belong to a conversation to a new project (or clear projectId). */
@@ -60,6 +61,7 @@ export const useCanvasStore = create<CanvasStore>()(
             conversationId: r.conversationId,
             title: r.title,
             content: r.content,
+            localOnly: r.localOnly,
             createdAt: r.createdAt,
             updatedAt: r.updatedAt,
           }));
@@ -81,11 +83,11 @@ export const useCanvasStore = create<CanvasStore>()(
 
       setStreamingDocId: (id) => set({ streamingDocId: id }),
 
-      createDocument: async ({ title, content, projectId, conversationId }) => {
+      createDocument: async ({ title, content, projectId, conversationId, localOnly }) => {
         const id = generateClientId();
         const now = new Date();
-        await canvasDbOps.createCanvasDocument({ id, title, content, projectId, conversationId, createdAt: now, updatedAt: now });
-        const doc: CanvasDocument = { id, title, content, projectId, conversationId, createdAt: now, updatedAt: now };
+        await canvasDbOps.createCanvasDocument({ id, title, content, projectId, conversationId, localOnly, createdAt: now, updatedAt: now });
+        const doc: CanvasDocument = { id, title, content, projectId, conversationId, localOnly, createdAt: now, updatedAt: now };
         set(s => ({ documents: [...s.documents, doc], activeDocumentId: id, isPanelOpen: true }));
         return id;
       },

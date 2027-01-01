@@ -17,8 +17,8 @@ export const STUB_APP_SETTINGS = {
   mem0ApiKey: "",
   enableMemory: false,
   useLocalMemory: true,
-  defaultModelId: "minimax-m2",
-  enabledModelIds: ["minimax-m2"],
+  defaultModelId: "minimax-m3.1-flash",
+  enabledModelIds: ["minimax-m3.1-flash"],
   defaultVoiceId: "en_US-lessac-medium",
   speechRate: 1.0,
   pushToTalkKey: "Ctrl+Space",
@@ -29,8 +29,8 @@ export const STUB_APP_SETTINGS = {
   privacyMode: "hybrid" as const,
   preferredBackend: "hybrid" as const,
   localModeModel: "qwen3-1.7b",
-  hybridModeModel: "minimax-m2",
-  cloudModeModel: "minimax-m2",
+  hybridModeModel: "minimax-m3.1-flash",
+  cloudModeModel: "minimax-m3.1-flash",
   airplaneMode: false,
   airplaneModeModel: "qwen3-1.7b",
   cloudTrustLevel: null as null,
@@ -71,6 +71,36 @@ export const TAURI_IPC_STUB_SCRIPT = `
       case 'detect_pii_with_gliner':
         // Returns an array of DetectedEntity (empty = no PII found)
         return Promise.resolve([]);
+
+      // Redaction: asks the current detector stub (a test may have replaced it),
+      // then applies known terms and detections to every text, like the backend.
+      case 'prepare_redacted_payload': {
+        var terms = ((args && args.terms) || []).slice();
+        var scan = args.scanIndices || (args.runGlinerOnIndex == null ? [] : [args.runGlinerOnIndex]);
+        return Promise.all(scan.map(function (i) {
+          return window.__TAURI_INTERNALS__.invoke('detect_pii_with_gliner', { text: args.messages[i] });
+        })).then(function (results) {
+          var newTerms = [];
+          results.forEach(function (found, n) {
+            (found || []).forEach(function (e) {
+              if (args.messages[scan[n]].indexOf(e.text) < 0) return;
+              if (terms.some(function (t) { return t.value === e.text; })) return;
+              var t = { label: e.label, value: e.text, replacement: '[' + e.label.toUpperCase() + '_' + (newTerms.length + 1) + ']' };
+              terms.push(t); newTerms.push(t);
+            });
+          });
+          var mappings = {}, count = 0;
+          var messages = args.messages.map(function (m) {
+            terms.forEach(function (t) {
+              var parts = m.split(t.value);
+              if (parts.length > 1) { mappings[t.replacement] = t.value; count += parts.length - 1; m = parts.join(t.replacement); }
+            });
+            return m;
+          });
+          return { messages: messages, mappings: mappings, redactionCount: count,
+                   detectedEntities: [], newTerms: newTerms, glinerRan: true };
+        });
+      }
 
       case 'get_app_settings':
         return Promise.resolve(APP_SETTINGS);

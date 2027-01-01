@@ -26,6 +26,9 @@ export function SettingsDialog({ isOpen, onClose }: SettingsDialogProps) {
   return (
     <div
       data-testid="settings-dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Settings"
       className="fixed inset-0 z-50 flex items-center justify-center bg-[hsl(var(--foreground)/0.15)]"
     >
       <div className="w-full max-w-4xl rounded-lg bg-[hsl(var(--card))] shadow-xl flex h-[80vh] overflow-hidden">
@@ -59,6 +62,7 @@ export function SettingsDialog({ isOpen, onClose }: SettingsDialogProps) {
             <button
               onClick={onClose}
               data-testid="settings-close"
+              aria-label="Close settings"
               className="rounded-full p-2 hover:bg-[hsl(var(--accent))] transition-colors"
             >
               <CloseIcon />

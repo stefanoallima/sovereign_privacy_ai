@@ -15,7 +15,7 @@ export function CreatePersonaDialog({ isOpen, onClose }: CreatePersonaDialogProp
   const [systemPrompt, setSystemPrompt] = useState("");
   const [temperature, setTemperature] = useState(0.7);
   const [maxTokens, setMaxTokens] = useState(2000);
-  const [preferredModelId, setPreferredModelId] = useState("qwen3-32b-fast");
+  const [preferredModelId, setPreferredModelId] = useState("");
 
   if (!isOpen) return null;
 
@@ -136,6 +136,7 @@ export function CreatePersonaDialog({ isOpen, onClose }: CreatePersonaDialogProp
                 onChange={(e) => setPreferredModelId(e.target.value)}
                 className="w-full rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 py-2 text-sm"
               >
+                <option value="">Use the default model</option>
                 {models.map((model) => (
                   <option key={model.id} value={model.id}>
                     {model.name} ({model.contextWindow / 1000}K context)

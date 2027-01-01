@@ -66,6 +66,7 @@ export interface LocalCanvasDocument {
   conversationId?: string;
   title: string;
   content: string;
+  localOnly?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }

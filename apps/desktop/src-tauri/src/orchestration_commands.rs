@@ -51,8 +51,8 @@ pub async fn orchestrated_generate(
     // Step 3: If uncertain and delegation is enabled, delegate to cloud
     if uncertainty.is_uncertain && enable_cloud_delegation {
         let key = api_key.unwrap_or_default();
-        let base_url = api_base_url.unwrap_or_else(|| "https://api.studio.nebius.ai/v1".into());
-        let model = cloud_model.unwrap_or_else(|| "Qwen/Qwen3-32B".into());
+        let base_url = api_base_url.unwrap_or_else(|| "https://api.tokenfactory.nebius.com/v1".into());
+        let model = cloud_model.unwrap_or_else(|| "MiniMaxAI/MiniMax-M3.1-Flash".into());
 
         if key.is_empty() {
             return Ok(OrchestratedResponse {

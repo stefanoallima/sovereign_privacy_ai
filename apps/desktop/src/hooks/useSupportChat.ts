@@ -1,19 +1,55 @@
 import { useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { useSettingsStore } from '@/stores';
+import { redactForCloud } from '@/services/cloud-redaction';
 
 interface SupportMessage {
   role: 'user' | 'assistant';
   content: string;
 }
 
-interface SupportReport {
+export interface SupportReport {
   type: 'bug' | 'feature';
   title: string;
   summary: string;
   steps: string;
   systemInfo: string;
+}
+
+const NEW_ISSUE_URL = 'https://github.com/stefanoallima/sovereign_privacy_ai/issues/new';
+
+/** GitHub's issue form, filled in. Nothing is posted until the user submits it there. */
+export function buildIssueUrl(report: SupportReport): string {
+  const body = `**Type**: ${report.type === 'bug' ? 'Bug' : 'Feature request'}
+${report.systemInfo}
+
+## Summary
+${report.summary}
+
+## ${report.type === 'bug' ? 'Steps to reproduce' : 'Description'}
+${report.steps}`;
+  // GitHub rejects very long URLs.
+  const params = new URLSearchParams({
+    title: report.title.slice(0, 200),
+    body: body.length > 4000 ? `${body.slice(0, 4000)}…` : body,
+    labels: report.type === 'bug' ? 'bug' : 'enhancement',
+  });
+  return `${NEW_ISSUE_URL}?${params}`;
+}
+
+/** The report ends up on a public page, so remove personal data before showing it. */
+async function redactReport(report: SupportReport): Promise<SupportReport> {
+  const [title, summary, steps] = await Promise.all(
+    [report.title, report.summary, report.steps].map((t) => redactForCloud(t))
+  );
+  return {
+    ...report,
+    title: title.redacted,
+    summary: summary.redacted,
+    steps: steps.redacted,
+  };
 }
 
 type Phase = 'chatting' | 'report_ready' | 'submitted';
@@ -130,7 +166,7 @@ export function useSupportChat() {
 
       const response = await invoke<string>('ollama_generate', {
         prompt,
-        model: useSettingsStore.getState().settings.airplaneModeModel,
+        model: useSettingsStore.getState().settings.localModeModel,
       });
 
       const cleaned = stripThinkTags(response);
@@ -181,18 +217,18 @@ ${conversationText}<|im_end|>
 
       const response = await invoke<string>('ollama_generate', {
         prompt: reportPrompt,
-        model: useSettingsStore.getState().settings.airplaneModeModel,
+        model: useSettingsStore.getState().settings.localModeModel,
       });
 
       const cleaned = stripThinkTags(response);
       const parsed = parseReport(cleaned, systemInfo);
 
       if (parsed) {
-        setReport(parsed);
+        setReport(await redactReport(parsed));
         setPhase('report_ready');
       } else {
         // Fallback: create a basic report from the conversation
-        setReport({
+        setReport(await redactReport({
           type: 'bug',
           title: 'Support request from in-app chat',
           summary: conversationMessages
@@ -201,7 +237,7 @@ ${conversationText}<|im_end|>
             .join(' '),
           steps: 'See summary above.',
           systemInfo,
-        });
+        }));
         setPhase('report_ready');
       }
     } catch (err) {
@@ -213,42 +249,14 @@ ${conversationText}<|im_end|>
 
   const submitReport = useCallback(async () => {
     if (!report) return;
-
-    setIsLoading(true);
     setError(null);
-
-    const body = `## Support Report
-
-**Type**: ${report.type === 'bug' ? 'Bug' : 'Feature Request'}
-**${report.systemInfo}**
-
-## Summary
-${report.summary}
-
-## Steps to Reproduce
-${report.steps}
-
----
-*Submitted from Sovereign AI in-app support*`;
-
-    const labels = ['support'];
-    if (report.type === 'bug') labels.push('bug');
-    else labels.push('enhancement');
-
+    const url = buildIssueUrl(report);
     try {
-      const url = await invoke<string>('submit_support_issue', {
-        issue: {
-          title: report.title,
-          body,
-          labels,
-        },
-      });
+      await openUrl(url);
       setIssueUrl(url);
       setPhase('submitted');
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setIsLoading(false);
+      setError(`Couldn't open your browser: ${err instanceof Error ? err.message : String(err)}`);
     }
   }, [report]);
 

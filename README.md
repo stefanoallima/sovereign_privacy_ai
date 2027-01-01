@@ -306,12 +306,14 @@ The default mode uses [Nebius Token Factory](https://tokenfactory.nebius.com) as
 
 | Model | Strengths | Context |
 |-------|----------|---------|
-| **MiniMax M2.1** (default) | Best balance of speed & quality | 128k |
-| Kimi K2.5 | Strong reasoning, long context | 128k |
-| Qwen3 32B | Fast, high quality | 128k |
+| **MiniMax M3.1 Flash** (default) | Best balance of speed & cost | 1M |
+| Qwen3.8 27B | High quality, long context | 1M |
+| DeepSeek V4.1 Flash | Strong reasoning, long context | 1M |
+| GLM 5.3 Flash | Low cost | 128k |
+| gpt-oss 120B | General purpose | 131k |
 
 > [!NOTE]
-> Model availability may change as Nebius updates their catalog. Check [Nebius Token Factory](https://tokenfactory.nebius.com) for the latest list. You can also add any OpenAI-compatible model via Settings → Custom Models.
+> Models come and go as Nebius updates their catalog. At startup the app checks which models your endpoint serves, turns off the ones that are gone and picks a working default. Check [Nebius Token Factory](https://tokenfactory.nebius.com) for the latest list. You can also add any OpenAI-compatible model via Settings → Custom Models.
 
 ### Local Mode (fully offline) -- Embedded llama.cpp
 

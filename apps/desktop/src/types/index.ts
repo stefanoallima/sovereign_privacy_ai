@@ -11,6 +11,8 @@ export interface LLMModel {
   outputCostPer1M: number;
   isEnabled: boolean;
   isDefault: boolean;
+  /** Turned off automatically because the endpoint no longer serves it. */
+  notServed?: boolean;
 }
 
 /** Citation returned by the Normattiva legal agent in `x_normattiva.citations`. */
@@ -276,6 +278,7 @@ export interface CanvasDocument {
   conversationId?: string;     // which chat generated it (optional)
   title: string;
   content: string;             // markdown
+  localOnly?: boolean;         // made on-device (local answer, filled form): never sent to the cloud
   createdAt: Date;
   updatedAt: Date;
 }

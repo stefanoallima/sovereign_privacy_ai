@@ -34,7 +34,7 @@ mod form_export;
 mod form_export_commands;
 mod form_fill;
 mod form_fill_commands;
-mod support_commands;
+mod pii_patterns;
 mod redaction;
 mod redaction_commands;
 mod local_memory;
@@ -423,7 +423,6 @@ pub fn run() {
             user_profile_commands::restore_redaction_terms,
             user_profile_commands::load_user_profile,
             // Support
-            support_commands::submit_support_issue,
             // Form Export (DOCX template filling & generation)
             form_export_commands::export_filled_docx,
             form_export_commands::generate_new_docx,

@@ -104,7 +104,7 @@ export class OpenAICompatibleClient {
   private apiKey: string;
   private baseUrl: string;
 
-  constructor(apiKey: string, baseUrl = "https://api.studio.nebius.ai/v1") {
+  constructor(apiKey: string, baseUrl = "https://api.tokenfactory.nebius.com/v1") {
     this.apiKey = apiKey;
     this.baseUrl = baseUrl.replace(/\/+$/, '');
   }

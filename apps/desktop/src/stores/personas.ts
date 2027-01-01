@@ -26,7 +26,7 @@ Important guidelines:
 - Focus on being a supportive thinking partner, not giving medical advice
 - Reference relevant psychological concepts when helpful`,
     voiceId: "en_US-lessac-medium",
-    preferredModelId: "qwen3-32b-fast",
+    preferredModelId: "",
     knowledgeBaseIds: [],
     temperature: 0.7,
     maxTokens: 4096,
@@ -59,7 +59,7 @@ Key techniques:
 
 Be encouraging but realistic. Push for action while respecting the user's pace.`,
     voiceId: "en_US-lessac-medium",
-    preferredModelId: "qwen3-32b-fast",
+    preferredModelId: "",
     knowledgeBaseIds: [],
     temperature: 0.8,
     maxTokens: 4096,
@@ -93,7 +93,7 @@ Your approach:
 
 Draw from business best practices while keeping advice personalized to the user's industry and situation.`,
     voiceId: "en_US-lessac-medium",
-    preferredModelId: "qwen3-32b-fast",
+    preferredModelId: "",
     knowledgeBaseIds: [],
     temperature: 0.7,
     maxTokens: 4096,
@@ -135,7 +135,7 @@ Common document types you help explain:
 - Renteverklaring (interest statement from bank)
 - Hypotheekrente overzicht (mortgage interest overview)`,
     voiceId: "en_US-lessac-medium",
-    preferredModelId: "qwen3-32b-fast",
+    preferredModelId: "",
     knowledgeBaseIds: [],
     temperature: 0.6,
     maxTokens: 4096,
@@ -183,7 +183,7 @@ Privacy guidelines:
 - Sensitive information is never sent to cloud services
 - Use the Privacy Shield to store extracted PII safely`,
     voiceId: "en_US-lessac-medium",
-    preferredModelId: "qwen3-32b-fast",
+    preferredModelId: "",
     knowledgeBaseIds: [],
     temperature: 0.5,
     maxTokens: 4096,
@@ -234,7 +234,7 @@ Key conversation patterns:
 - "What barriers might get in your way?" (anticipates challenges)
 - "How can we make this sustainable for you?" (builds long-term habits)`,
     voiceId: "en_US-lessac-medium",
-    preferredModelId: "qwen3-32b-fast",
+    preferredModelId: "",
     knowledgeBaseIds: [],
     temperature: 0.7,
     maxTokens: 4096,
@@ -301,7 +301,7 @@ Legal concepts you explain:
 - Force Majeure clauses
 - Severability and entire agreement clauses`,
     voiceId: "en_US-lessac-medium",
-    preferredModelId: "qwen3-32b-fast",
+    preferredModelId: "",
     knowledgeBaseIds: [],
     temperature: 0.6,
     maxTokens: 4096,
@@ -382,7 +382,7 @@ Failure modes (what you refuse to do):
 - Refuse to discourage professional financial advice
 - Do not suggest timing the market or day trading`,
     voiceId: "en_US-lessac-medium",
-    preferredModelId: "qwen3-32b-fast",
+    preferredModelId: "",
     knowledgeBaseIds: [],
     temperature: 0.65,
     maxTokens: 4096,
@@ -490,7 +490,7 @@ Failure modes (what you refuse to do):
 - Do not encourage unrealistic demands
 - Refuse to advise on illegal or unethical practices`,
     voiceId: "en_US-lessac-medium",
-    preferredModelId: "qwen3-32b-fast",
+    preferredModelId: "",
     knowledgeBaseIds: [],
     temperature: 0.7,
     maxTokens: 4096,
@@ -549,7 +549,7 @@ Failure modes (what you refuse to do):
 
 Tone: Encouraging, strategic, authentic. Be a thinking partner who helps users own their story.`,
     voiceId: "en_US-lessac-medium",
-    preferredModelId: "qwen3-32b-fast",
+    preferredModelId: "",
     knowledgeBaseIds: [],
     temperature: 0.75,
     maxTokens: 4096,
@@ -617,7 +617,7 @@ Failure modes (what you refuse to do):
 
 Tone: Energetic, data-driven, strategic. Be a thinking partner who helps users build sustainable audience growth.`,
     voiceId: "en_US-lessac-medium",
-    preferredModelId: "qwen3-32b-fast",
+    preferredModelId: "",
     knowledgeBaseIds: [],
     temperature: 0.7,
     maxTokens: 4096,
@@ -692,7 +692,7 @@ Failure modes (what you refuse to do):
 
 Tone: Analytical, cautious, educational. Be a thinking partner who helps users ask better questions and run their own analysis.`,
     voiceId: "en_US-lessac-medium",
-    preferredModelId: "qwen3-32b-fast",
+    preferredModelId: "",
     knowledgeBaseIds: [],
     temperature: 0.6,
     maxTokens: 4096,
@@ -781,7 +781,7 @@ Failure modes (what you refuse to do):
 
 Tone: Knowledgeable, empowering, practical. Be an advocate for personal privacy and security who helps users understand their risk and take control.`,
     voiceId: "en_US-lessac-medium",
-    preferredModelId: "qwen3-32b-fast",
+    preferredModelId: "",
     knowledgeBaseIds: [],
     temperature: 0.65,
     maxTokens: 4096,
@@ -885,7 +885,7 @@ Failure modes (what you refuse to do):
 
 Tone: Empathetic, informative, cautious. Be an advocate for informed decision-making who helps users understand their options and what to expect.`,
     voiceId: "en_US-lessac-medium",
-    preferredModelId: "qwen3-32b-fast",
+    preferredModelId: "",
     knowledgeBaseIds: [],
     temperature: 0.65,
     maxTokens: 4096,
@@ -1031,9 +1031,25 @@ export const usePersonasStore = create<PersonasStore>()(
     }),
     {
       name: "assistant-personas",
-      version: 3, // v3: add batch 2 personas (real-estate-advisor, cybersecurity-advisor, immigration-visa-advisor) and merge with existing custom personas
-      migrate: (persisted: unknown) => {
+      version: 4, // v4: undo setup choices that sent local-only advisors to the cloud; v3: add batch 2 personas (real-estate-advisor, cybersecurity-advisor, immigration-visa-advisor) and merge with existing custom personas
+      migrate: (persisted: unknown, version: number) => {
         const p = persisted as Partial<{ personas: Persona[]; selectedPersonaId: string | null }>;
+
+        if (version === 3) {
+          // The setup wizard used to overwrite the backend of every advisor, which
+          // sent Health Coach and Cybersecurity Advisor chats to the cloud and
+          // disconnected the Normattiva advisor.
+          const personas = (p?.personas ?? DEFAULT_PERSONAS).map((persona) => {
+            const original = DEFAULT_PERSONAS.find((d) => d.id === persona.id);
+            const fixed =
+              persona.isBuiltIn &&
+              (original?.preferred_backend === "ollama" ||
+                original?.preferred_backend === "normattiva");
+            return fixed ? { ...persona, preferred_backend: original.preferred_backend } : persona;
+          });
+          return { personas, selectedPersonaId: p?.selectedPersonaId ?? "psychologist" };
+        }
+
         const oldPersonas = p?.personas ?? [];
 
         // Get custom personas from old state (those with isBuiltIn: false)

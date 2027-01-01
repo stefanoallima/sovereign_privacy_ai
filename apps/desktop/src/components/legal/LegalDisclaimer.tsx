@@ -5,15 +5,21 @@ import { BRAND_DEFAULTS } from "@/config/defaults";
 
 export function LegalDisclaimer() {
   const { settings, updateSettings } = useSettingsStore();
+  const text = BRAND_DEFAULTS[BRAND].legalDisclaimerText;
+  if (!IS_NORMATTIVA || settings.legalDisclaimerAcknowledged || !text) return null;
+  return (
+    <DisclaimerDialog
+      text={text}
+      onAccept={() => updateSettings({ legalDisclaimerAcknowledged: true })}
+    />
+  );
+}
+
+// Separate component: its effect must not sit behind the early return above, or
+// accepting the notice changes the number of hooks and crashes the app.
+function DisclaimerDialog({ text, onAccept }: { text: string; onAccept: () => void }) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
-
-  if (!IS_NORMATTIVA) return null;
-  if (settings.legalDisclaimerAcknowledged) return null;
-
-  const defaults = BRAND_DEFAULTS[BRAND];
-  const text = defaults.legalDisclaimerText;
-  if (!text) return null;
 
   // Focus management: move focus into the dialog on mount, trap Tab/Shift+Tab
   // within the dialog, and restore focus to the previously-focused element on
@@ -68,7 +74,7 @@ export function LegalDisclaimer() {
 
         <button
           ref={buttonRef}
-          onClick={() => updateSettings({ legalDisclaimerAcknowledged: true })}
+          onClick={onAccept}
           className="w-full rounded-lg bg-[hsl(var(--primary))] px-4 py-2 text-sm font-medium text-[hsl(var(--primary-foreground))] hover:opacity-90 transition-opacity"
         >
           Ho capito · I Understand

@@ -14,7 +14,12 @@ export function jsFallbackRedact(
   for (const term of terms) {
     if (!term.value || term.value.length < 2) continue;
     const escaped = term.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const regex = new RegExp(escaped, "gi");
+    // Same rule as redaction.rs: very short values match whole words only, so
+    // "Jan" does not turn "January" into "[NAME]uary".
+    const wholeWord = [...term.value].length <= 3 && /^[\p{L}\p{N}]+$/u.test(term.value);
+    const regex = wholeWord
+      ? new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "giu")
+      : new RegExp(escaped, "gi");
     const matches = result.match(regex);
     if (matches && matches.length > 0) {
       count += matches.length;

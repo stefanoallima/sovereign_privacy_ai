@@ -162,6 +162,7 @@ pub async fn determine_backend(persona: &Persona, inference: &dyn LocalInference
 
 /// Make a backend routing decision for a specific request
 /// IMPORTANT: This function enforces privacy-first routing:
+/// - the local-only backend never falls back to the cloud
 /// - "required" mode BLOCKS if Ollama unavailable or anonymization fails
 /// - "optional" mode warns but allows fallback
 /// - Attribute-only mode recommended for maximum privacy
@@ -218,62 +219,33 @@ pub async fn make_routing_decision(
             }
         }
         "normattiva" => {
-            if matches!(anonymization_mode, AnonymizationMode::Required) && enable_anonymization {
-                warn!("Normattiva backend with required anonymization - using attributes-only mode");
-                BackendDecision {
-                    backend: BackendType::Normattiva,
-                    // anonymize: false means "do not perform anonymization in the routing layer"
-                    // (this backend is cloud-only, no local anonymization possible).
-                    // The actual PII redaction is handled by the desktop pipeline (GLiNER → redactForCloud).
-                    anonymize: false,
-                    model: persona.preferred_model_id.clone().into(),
-                    reason: "Legal AI (Normattiva) with attributes-only (required privacy mode)".to_string(),
-                    content_mode: ContentMode::AttributesOnly,
-                    fallback: FallbackEvent::None,
-                    is_safe: true,
-                }
-            } else {
-                BackendDecision {
-                    backend: BackendType::Normattiva,
-                    anonymize: false,
-                    model: persona.preferred_model_id.clone().into(),
-                    reason: "Legal AI (Normattiva) direct cloud (fastest)".to_string(),
-                    content_mode: ContentMode::FullText,
-                    fallback: FallbackEvent::None,
-                    is_safe: true,
-                }
+            // The full question is sent: the attribute extractor only knows Dutch
+            // tax categories and would strip a legal question of its substance.
+            // Redaction happens in the desktop pipeline, which refuses to send for
+            // "required" advisors unless PII detection actually ran.
+            BackendDecision {
+                backend: BackendType::Normattiva,
+                anonymize: false,
+                model: persona.preferred_model_id.clone().into(),
+                reason: "Legal AI (Normattiva)".to_string(),
+                content_mode: ContentMode::FullText,
+                fallback: FallbackEvent::None,
+                is_safe: true,
             }
         }
         "ollama" => {
             if !local_available {
-                // Ollama not available - check if we can fallback
-                match anonymization_mode {
-                    AnonymizationMode::Required => {
-                        // BLOCK - cannot proceed without local inference
-                        error!("Ollama backend required but service unavailable - BLOCKING request");
-                        BackendDecision {
-                            backend: BackendType::Ollama,
-                            anonymize: false,
-                            model: None,
-                            reason: "BLOCKED: Ollama service required but unavailable".to_string(),
-                            content_mode: ContentMode::FullText,
-                            fallback: FallbackEvent::Blocked("Ollama service unavailable".to_string()),
-                            is_safe: false,
-                        }
-                    }
-                    _ => {
-                        // Optional or None - warn and fallback to Nebius
-                        warn!("Ollama backend unavailable, falling back to Nebius (optional mode)");
-                        BackendDecision {
-                            backend: BackendType::Nebius,
-                            anonymize: false,
-                            model: persona.preferred_model_id.clone().into(),
-                            reason: "Fallback to cloud (Ollama unavailable)".to_string(),
-                            content_mode: ContentMode::FullText,
-                            fallback: FallbackEvent::OllamaUnavailable,
-                            is_safe: true,
-                        }
-                    }
+                // A "Local Only" advisor promises that nothing leaves the device,
+                // so there is no cloud fallback whatever the anonymization mode.
+                error!("Local-only backend unavailable - BLOCKING request");
+                BackendDecision {
+                    backend: BackendType::Ollama,
+                    anonymize: false,
+                    model: None,
+                    reason: "BLOCKED: this advisor only runs on your device, and no local model is available".to_string(),
+                    content_mode: ContentMode::FullText,
+                    fallback: FallbackEvent::Blocked("Local model unavailable".to_string()),
+                    is_safe: false,
                 }
             } else {
                 let model = persona.local_ollama_model.clone()
@@ -611,7 +583,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn make_routing_decision_normattiva_required_uses_attributes_only() {
+    async fn normattiva_required_sends_the_full_question() {
         use crate::db::Persona;
         use crate::inference::{InferenceError, LocalInference, ModelStatus};
 
@@ -665,9 +637,21 @@ mod tests {
 
         let decision = make_routing_decision(&persona, &Stub, "test request").await.unwrap();
         assert_eq!(decision.backend, BackendType::Normattiva);
-        assert_eq!(decision.content_mode, ContentMode::AttributesOnly);
+        assert_eq!(decision.content_mode, ContentMode::FullText);
         assert_eq!(decision.fallback, FallbackEvent::None);
         assert!(decision.is_safe);
+
+        // Same stub (no local model): a local-only advisor is blocked in every mode.
+        for mode in ["none", "optional", "required"] {
+            let local = Persona {
+                preferred_backend: "ollama".into(),
+                anonymization_mode: mode.into(),
+                ..persona.clone()
+            };
+            let decision = make_routing_decision(&local, &Stub, "test").await.unwrap();
+            assert_eq!(decision.backend, BackendType::Ollama, "{mode}");
+            assert!(!decision.is_safe, "{mode}");
+        }
     }
 
     #[test]

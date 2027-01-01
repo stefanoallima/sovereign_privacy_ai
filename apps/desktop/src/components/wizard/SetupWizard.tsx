@@ -71,7 +71,11 @@ export function SetupWizard() {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-[hsl(var(--background))]">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Setup"
+      className="fixed inset-0 z-50 flex flex-col bg-[hsl(var(--background))]">
       {/* Header */}
       <div className="flex items-center justify-between px-6 py-4 border-b border-[hsl(var(--border)/0.5)]">
         <div className="flex items-center gap-3">

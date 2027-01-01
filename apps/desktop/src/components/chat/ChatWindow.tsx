@@ -19,7 +19,10 @@ import { PromptReviewPanel } from "./PromptReviewPanel";
 import { LivingBrief } from "./LivingBrief";
 import { AttachmentPreview } from "./AttachmentPreview";
 import { getNebiusClient } from "@/services/nebius";
+import { allowsBackgroundCloud, getEffectiveMode } from "@/services/chat-routing";
+import { isLocalTurn } from "@/services/chat-history";
 import { BRAND } from "@/config/branding";
+import { BRAND_DEFAULTS } from "@/config/defaults";
 import { filterVisiblePersonas } from "@/config/filters";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -153,6 +156,13 @@ function extractCanvasTitle(content: string): string {
   return "Canvas Document";
 }
 
+/** A title from the user's first words, for chats that must not use the cloud. */
+function titleFromText(text: string): string {
+  const words = text.replace(/\s+/g, " ").trim().split(" ");
+  const title = words.slice(0, 6).join(" ").slice(0, 50).trim();
+  return words.length > 6 || title.length === 50 ? `${title}…` : title;
+}
+
 interface ModelStatus {
   is_downloaded: boolean;
   is_loaded: boolean;
@@ -212,7 +222,7 @@ export function ChatWindow() {
   const getDefaultModel = useSettingsStore((s) => s.getDefaultModel);
   const isAirplaneModeActive = useSettingsStore((s) => s.isAirplaneModeActive);
   const setPrivacyMode = useSettingsStore((s) => s.setPrivacyMode);
-  const getActivePrivacyMode = useSettingsStore((s) => s.getActivePrivacyMode);
+  const resolveModel = useSettingsStore((s) => s.resolveModel);
 
   const personas = usePersonasStore((s) => s.personas);
   const getPersonaById = usePersonasStore((s) => s.getPersonaById);
@@ -279,9 +289,11 @@ export function ChatWindow() {
       },
     [defaultModel, availableModels]
   );
-  const activePrivacyMode = useMemo(
-    () => getActivePrivacyMode(persona),
-    [settings.privacyMode, persona]
+  // What will really happen to the next message: the same rule the send uses.
+  const activePrivacyMode = getEffectiveMode(
+    settings.privacyMode,
+    persona,
+    resolveModel(conversation?.modelId)
   );
 
   // Brand-filtered personas for menus/selectors. The current conversation's
@@ -380,6 +392,9 @@ export function ChatWindow() {
         content: canvasContent,
         projectId,
         conversationId: convId ?? undefined,
+        localOnly: useChatStore
+          .getState()
+          .messages[convId ?? ""]?.some((m) => m.id === messageId && isLocalTurn(m)),
       });
       if (messageId) {
         await linkMessageToCanvas(messageId, docId, intro);
@@ -392,62 +407,68 @@ export function ChatWindow() {
   const stripThinking = (text: string) =>
     text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
 
-  // Core title generator — takes any conv ID + first user/assistant messages
+  // Name a chat from its first exchange. The cloud is used only where an ordinary
+  // message would go without review; otherwise the title is the user's own words.
   const generateTitleFor = useCallback(
-    async (convId: string, userMsg: string, assistantMsg: string) => {
-      if (!settings.nebiusApiKey) return;
-      // Use a model the user actually has enabled; a hardcoded id 404s once the endpoint
-      // retires it.
-      const titleModel = useSettingsStore.getState().getTitleModel();
-      if (!titleModel) return;
-      try {
-        const client = getNebiusClient(
-          settings.nebiusApiKey,
-          settings.nebiusApiEndpoint
-        );
-        // Redact PII before the title-gen request; rehydrate the returned
-        // title locally. No raw PII leaves the machine for titles.
-        const { redactForCloud, rehydrateFromCloud } = await import(
-          "@/services/cloud-redaction"
-        );
-        const uRes = await redactForCloud(userMsg.slice(0, 400));
-        const aRes = await redactForCloud(
-          stripThinking(assistantMsg).slice(0, 400)
-        );
-        const titleMappings = new Map<string, string>([
-          ...uRes.mappings,
-          ...aRes.mappings,
-        ]);
-        const response = await client.chatCompletion({
-          model: titleModel.apiModelId,
-          messages: [
-            {
-              role: "system",
-              content:
-                "Generate a short, concise title (max 5 words) for this conversation. Reply with ONLY the title, no quotes, no thinking.",
-            },
-            { role: "user", content: uRes.redacted },
-            {
-              role: "assistant",
-              content: aRes.redacted,
-            },
-          ],
-          temperature: 0.3,
-          max_tokens: 20,
-        });
-        const raw = response.choices[0]?.message.content ?? "";
-        const title = rehydrateFromCloud(
-          stripThinking(raw)
-            .replace(/^["']|["']$/g, "")
-            .trim(),
-          titleMappings
-        );
-        if (title) await updateConversationTitle(convId, title);
-      } catch (error) {
-        console.error("Failed to generate title:", error);
+    async (convId: string, msgs: Message[]) => {
+      const userMsg = msgs.find((m) => m.role === "user")?.content ?? "";
+      const assistantMsg = msgs.find((m) => m.role === "assistant")?.content ?? "";
+      if (!userMsg || !assistantMsg) return;
+
+      const store = useSettingsStore.getState();
+      const conv = useChatStore.getState().conversations.find((c) => c.id === convId);
+      const mode = getEffectiveMode(
+        store.settings.privacyMode,
+        conv ? getPersonaById(conv.personaId) : undefined,
+        store.resolveModel(conv?.modelId)
+      );
+      const titleModel = store.getTitleModel();
+
+      let title = "";
+      if (
+        store.settings.nebiusApiKey &&
+        titleModel &&
+        allowsBackgroundCloud(mode, store.settings) &&
+        !msgs.some(isLocalTurn)
+      ) {
+        try {
+          const { redactForCloud, rehydrateFromCloud } = await import(
+            "@/services/cloud-redaction"
+          );
+          const uRes = await redactForCloud(userMsg.slice(0, 400));
+          const aRes = await redactForCloud(stripThinking(assistantMsg).slice(0, 400));
+          if (mode === "cloud" || (uRes.detectionRan && aRes.detectionRan)) {
+            const response = await getNebiusClient(
+              store.settings.nebiusApiKey,
+              store.settings.nebiusApiEndpoint
+            ).chatCompletion({
+              model: titleModel.apiModelId,
+              messages: [
+                {
+                  role: "system",
+                  content:
+                    "Generate a short, concise title (max 5 words) for this conversation. Reply with ONLY the title, no quotes, no thinking.",
+                },
+                { role: "user", content: uRes.redacted },
+                { role: "assistant", content: aRes.redacted },
+              ],
+              temperature: 0.3,
+              max_tokens: 20,
+            });
+            title = rehydrateFromCloud(
+              stripThinking(response.choices[0]?.message.content ?? "")
+                .replace(/^["']|["']$/g, "")
+                .trim(),
+              new Map([...uRes.mappings, ...aRes.mappings])
+            );
+          }
+        } catch (error) {
+          console.error("Failed to generate title:", error);
+        }
       }
+      await updateConversationTitle(convId, title || titleFromText(userMsg));
     },
-    [settings.nebiusApiKey, settings.nebiusApiEndpoint, updateConversationTitle]
+    [updateConversationTitle, getPersonaById]
   );
 
   // Auto-generate title for active conversation after first exchange
@@ -458,38 +479,25 @@ export function ChatWindow() {
     const conv = state.getCurrentConversation();
     if (!isLoading && msgs.length >= 2 && conv?.title === "New Conversation") {
       generatingTitleRef.current = true;
-      const userMsg = msgs.find((m) => m.role === "user")?.content ?? "";
-      const assistantMsg =
-        msgs.find((m) => m.role === "assistant")?.content ?? "";
-      generateTitleFor(currentConversationId, userMsg, assistantMsg).finally(
-        () => {
-          generatingTitleRef.current = false;
-        }
-      );
+      generateTitleFor(currentConversationId, msgs).finally(() => {
+        generatingTitleRef.current = false;
+      });
     }
   }, [messages.length, isLoading, currentConversationId, generateTitleFor]);
 
   // Hourly catch-up: retitle any "New Conversation" that has messages (deferred so startup stays snappy)
   useEffect(() => {
     const retitleStale = async () => {
-      if (!settings.nebiusApiKey) return;
-      const { conversations: allConvs } = useChatStore.getState();
-      const stale = allConvs.filter(
-        (c) => c.title === "New Conversation" && !c.isIncognito
-      );
+      const stale = useChatStore
+        .getState()
+        .conversations.filter((c) => c.title === "New Conversation" && !c.isIncognito);
       for (const conv of stale) {
         try {
-          const { db } = await import("@/lib/db");
-          const msgs = await db.messages
-            .where("conversationId")
-            .equals(conv.id)
-            .sortBy("createdAt");
-          const userMsg = msgs.find((m) => m.role === "user")?.content ?? "";
-          const assistantMsg =
-            msgs.find((m) => m.role === "assistant")?.content ?? "";
-          if (userMsg && assistantMsg) {
-            await generateTitleFor(conv.id, userMsg, assistantMsg);
-          }
+          const { dbOps } = await import("@/lib/db");
+          await generateTitleFor(
+            conv.id,
+            (await dbOps.getMessagesByConversation(conv.id)) as Message[]
+          );
         } catch {
           /* ignore per-conv errors */
         }
@@ -503,7 +511,7 @@ export function ChatWindow() {
       clearTimeout(initialTimer);
       clearInterval(interval);
     };
-  }, [settings.nebiusApiKey, generateTitleFor]);
+  }, [generateTitleFor]);
 
   // Auto-route structured AI responses to canvas
   const prevIsLoadingRef = useRef(false);
@@ -532,6 +540,7 @@ export function ChatWindow() {
           content: canvasContent,
           projectId,
           conversationId: currentConversationId,
+          localOnly: isLocalTurn(lastMsg),
         }).then((docId) => {
           linkMessageToCanvas(msgId, docId, intro);
         });
@@ -765,8 +774,8 @@ ${attachment.textContent}`;
           <span className="text-[hsl(var(--primary))]">Your rules.</span>
         </h2>
         <p className="max-w-sm text-[hsl(var(--muted-foreground))] mb-10 text-base leading-relaxed animate-fade-in">
-          Private coaching, therapy, and brainstorming — nothing leaves your
-          device unless you say so.
+          Private coaching, therapy, and brainstorming — you choose what stays on
+          your device and what goes to the cloud.
         </p>
 
         {!hasApiKey && !isAirplane && (
@@ -783,7 +792,7 @@ ${attachment.textContent}`;
         )}
 
         {/* Privacy Engine Setup Card */}
-        {modelStatus && !modelStatus.is_downloaded && (
+        {!BRAND_DEFAULTS[BRAND].hideOllama && modelStatus && !modelStatus.is_downloaded && (
           <div className="rounded-2xl border border-[hsl(var(--border)/0.5)] bg-[hsl(var(--card)/0.8)] backdrop-blur-sm p-6 max-w-md mb-6 animate-slide-up">
             <div className="flex items-center gap-3 mb-3">
               <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[hsl(var(--primary)/0.15)]">
@@ -829,7 +838,7 @@ ${attachment.textContent}`;
           </div>
         )}
 
-        {modelStatus?.is_downloaded && (
+        {!BRAND_DEFAULTS[BRAND].hideOllama && modelStatus?.is_downloaded && (
           <div className="flex items-center gap-2 mb-6 px-4 py-2 rounded-xl bg-green-500/10 border border-green-500/20 animate-fade-in">
             <CheckCircle2 className="h-4 w-4 text-green-600 dark:text-green-400" />
             <span className="text-sm font-medium text-green-700 dark:text-green-400">
@@ -1111,35 +1120,12 @@ ${attachment.textContent}`;
             <div className="mb-4">
               <PromptReviewPanel
                 originalMessage={pendingReview.originalMessage}
-                processedPrompt={pendingReview.processedPrompt}
+                payload={pendingReview.payload}
                 contentMode={pendingReview.processed.content_mode}
                 attributesCount={pendingReview.processed.attributes_count}
                 privacyInfo={pendingReview.processed.info}
-                piiReport={pendingReview.piiReport}
-                historyMessages={messages.map((m) => {
-                  // Show redacted content so user sees what cloud actually receives
-                  let content = m.content;
-                  const { settings } = useSettingsStore.getState();
-                  if (settings.autoRedactAllContent) {
-                    const profile = selectActiveProfile(useUserContextStore.getState());
-                    const terms = profile?.customRedactTerms || [];
-                    for (const term of terms) {
-                      if (term.value && term.value.length >= 2) {
-                        const escaped = term.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                        content = content.replace(new RegExp(escaped, 'gi'), term.replacement);
-                      }
-                    }
-                  }
-                  return { role: m.role as "user" | "assistant", content };
-                })}
-                canvasDocs={
-                  Array.from(canvasTitleMap.entries()).map(([id, title]) => ({
-                    id,
-                    title,
-                  }))
-                }
-                onApprove={(editedPrompt, opts) =>
-                  void approveAndSend(editedPrompt, opts)
+                onApprove={(editedPrompt, excluded) =>
+                  void approveAndSend(editedPrompt, excluded)
                 }
                 onCancel={() => {
                   const original = cancelReview();

@@ -116,7 +116,7 @@ export function ApiSettings() {
             value={endpoint}
             onChange={(e) => setEndpoint(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && handleSaveEndpoint()}
-            placeholder="https://api.studio.nebius.ai/v1"
+            placeholder="https://api.tokenfactory.nebius.com/v1"
             className="flex-1 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-4 py-2 text-sm focus:border-[hsl(var(--ring))] focus:outline-none focus:ring-1 focus:ring-[hsl(var(--ring))]"
           />
           <button

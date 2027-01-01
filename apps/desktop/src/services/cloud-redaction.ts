@@ -25,6 +25,11 @@ export interface CloudRedaction {
   redacted: string;
   /** token -> original value, for rehydrating the response locally. */
   mappings: Map<string, string>;
+  /**
+   * True only if the neural detector scanned the whole text. When false, only
+   * already-known and fixed-format values were removed.
+   */
+  detectionRan: boolean;
 }
 
 // GLiNER (ONNX) has a bounded context window; long text is scanned in overlapping
@@ -85,12 +90,16 @@ export function dropOverlappingEntities(entities: GlinerEntity[]): GlinerEntity[
 }
 
 /** Run GLiNER over every window; return entities with ABSOLUTE positions (deduped). */
-async function detectGlinerEntities(text: string): Promise<GlinerEntity[]> {
+async function detectGlinerEntities(
+  text: string
+): Promise<{ entities: GlinerEntity[]; complete: boolean }> {
+  let complete = true;
   const out: GlinerEntity[] = [];
   const seen = new Set<string>();
   const windows = glinerWindows(text);
   const last = windows[windows.length - 1];
   if (last && last.offset + last.chunk.length < text.length) {
+    complete = false;
     console.warn(
       `[cloud-redaction] GLiNER window cap (${windows.length}) reached; ~${
         text.length - (last.offset + last.chunk.length)
@@ -107,7 +116,8 @@ async function detectGlinerEntities(text: string): Promise<GlinerEntity[]> {
           enabledLabels: null,
         })) || [];
     } catch {
-      // One bad window is non-fatal; other windows + the known-terms pass apply.
+      // Other windows + the known-terms pass still apply, but say it was partial.
+      complete = false;
       continue;
     }
     for (const e of entities) {
@@ -124,7 +134,7 @@ async function detectGlinerEntities(text: string): Promise<GlinerEntity[]> {
     }
   }
   // Drop overlapping ranges so the position-based replacement stays correct.
-  return dropOverlappingEntities(out);
+  return { entities: dropOverlappingEntities(out), complete };
 }
 
 // #2/#3: the PII vault AND the registry persist via ASYNC (encrypted) storage, so a
@@ -254,7 +264,9 @@ export async function redactKnownTermsBatch(
  * an EGRESS BACKSTOP so already-known raw PII can never leave — even if a caller
  * forgot to call `redactForCloud` first.
  */
-export async function redactKnownTerms(text: string): Promise<CloudRedaction> {
+export async function redactKnownTerms(
+  text: string
+): Promise<Omit<CloudRedaction, "detectionRan">> {
   const mappings = new Map<string, string>();
   if (!text || !text.trim()) return { redacted: text, mappings };
 
@@ -309,6 +321,8 @@ export interface PreparedPayloadResult {
   redactionCount: number;
   detectedEntities: GlinerEntity[];
   newTerms: PreparedRedactTerm[];
+  /** True only if the neural detector scanned ALL requested texts. */
+  detectionRan: boolean;
 }
 
 interface PreparedPayloadWire {
@@ -317,12 +331,15 @@ interface PreparedPayloadWire {
   redactionCount: number;
   detectedEntities: GlinerEntity[];
   newTerms: PreparedRedactTerm[];
+  glinerRan?: boolean;
 }
 
 async function tryPrepareRedactedPayloadRust(
   messages: string[],
   opts?: {
     runGlinerOnIndex?: number;
+    /** Texts to scan for unknown personal data. Overrides runGlinerOnIndex. */
+    scanIndices?: number[];
     useCache?: boolean;
     persistNewTerms?: boolean;
     confidenceThreshold?: number | null;
@@ -336,6 +353,7 @@ async function tryPrepareRedactedPayloadRust(
       redactionCount: 0,
       detectedEntities: [],
       newTerms: [],
+      detectionRan: false,
     };
   }
 
@@ -358,6 +376,7 @@ async function tryPrepareRedactedPayloadRust(
         messages,
         terms: mappedTerms,
         runGlinerOnIndex: opts?.runGlinerOnIndex ?? null,
+        scanIndices: opts?.scanIndices ?? null,
         confidenceThreshold: opts?.confidenceThreshold ?? null,
         enabledLabels: opts?.enabledLabels ?? null,
         useCache: opts?.useCache ?? true,
@@ -389,6 +408,7 @@ async function tryPrepareRedactedPayloadRust(
         redactionCount: res.redactionCount ?? mappings.size,
         detectedEntities,
         newTerms,
+        detectionRan: res.glinerRan === true,
       };
     }
   } catch (err) {
@@ -404,10 +424,10 @@ async function applyGlinerFallback(
   text: string,
   mappings: Map<string, string>,
   persistNewTerms: boolean
-): Promise<{ text: string; entities: GlinerEntity[] }> {
-  const entities = await detectGlinerEntities(text);
+): Promise<{ text: string; entities: GlinerEntity[]; complete: boolean }> {
+  const { entities, complete } = await detectGlinerEntities(text);
   if (entities.length === 0 || !persistNewTerms) {
-    return { text, entities };
+    return { text, entities, complete };
   }
 
   const { useUserContextStore } = await import("@/stores/userContext");
@@ -423,7 +443,7 @@ async function applyGlinerFallback(
     validEntities.push({ entity: e, original });
   }
   if (validEntities.length === 0) {
-    return { text, entities };
+    return { text, entities, complete };
   }
 
   const tokens = useUserContextStore
@@ -444,7 +464,7 @@ async function applyGlinerFallback(
       updated.substring(0, entity.start) + token + updated.substring(entity.end);
     mappings.set(token, original);
   }
-  return { text: updated, entities };
+  return { text: updated, entities, complete };
 }
 
 /**
@@ -456,6 +476,8 @@ export async function prepareRedactedPayload(
   messages: string[],
   opts?: {
     runGlinerOnIndex?: number;
+    /** Texts to scan for unknown personal data. Overrides runGlinerOnIndex. */
+    scanIndices?: number[];
     useCache?: boolean;
     persistNewTerms?: boolean;
     confidenceThreshold?: number | null;
@@ -467,15 +489,14 @@ export async function prepareRedactedPayload(
 
   const working = [...messages];
   const mappings = new Map<string, string>();
-  let detectedEntities: GlinerEntity[] = [];
+  const detectedEntities: GlinerEntity[] = [];
+  const scan =
+    opts?.scanIndices ??
+    (typeof opts?.runGlinerOnIndex === "number" ? [opts.runGlinerOnIndex] : []);
+  let detectionRan = scan.length > 0;
 
-  if (
-    typeof opts?.runGlinerOnIndex === "number" &&
-    opts.runGlinerOnIndex >= 0 &&
-    opts.runGlinerOnIndex < working.length &&
-    working[opts.runGlinerOnIndex]?.trim()
-  ) {
-    const idx = opts.runGlinerOnIndex;
+  for (const idx of scan) {
+    if (!working[idx]?.trim()) continue;
     try {
       const res = await applyGlinerFallback(
         working[idx],
@@ -483,9 +504,11 @@ export async function prepareRedactedPayload(
         opts?.persistNewTerms !== false
       );
       working[idx] = res.text;
-      detectedEntities = res.entities;
+      detectedEntities.push(...res.entities);
+      detectionRan = detectionRan && res.complete;
     } catch {
       // GLiNER unavailable — known-terms pass below still applies.
+      detectionRan = false;
     }
   }
 
@@ -498,6 +521,7 @@ export async function prepareRedactedPayload(
     redactionCount: mappings.size,
     detectedEntities,
     newTerms: [],
+    detectionRan,
   };
 }
 
@@ -510,7 +534,8 @@ export async function prepareRedactedPayload(
  */
 export async function redactForCloud(text: string): Promise<CloudRedaction> {
   const mappings = new Map<string, string>();
-  if (!text || !text.trim()) return { redacted: text, mappings };
+  // Nothing to scan, so nothing was missed.
+  if (!text || !text.trim()) return { redacted: text, mappings, detectionRan: true };
 
   const prepared = await tryPrepareRedactedPayloadRust([text], {
     runGlinerOnIndex: 0,
@@ -521,13 +546,16 @@ export async function redactForCloud(text: string): Promise<CloudRedaction> {
     return {
       redacted: prepared.messages[0],
       mappings: prepared.mappings,
+      detectionRan: prepared.detectionRan,
     };
   }
 
   let out = text;
+  let detectionRan = false;
   try {
     const res = await applyGlinerFallback(out, mappings, true);
     out = res.text;
+    detectionRan = res.complete;
   } catch {
     // GLiNER unavailable — known-terms pass below still covers known PII.
   }
@@ -537,7 +565,7 @@ export async function redactForCloud(text: string): Promise<CloudRedaction> {
   out = known.redacted;
   for (const [k, v] of known.mappings) mappings.set(k, v);
 
-  return { redacted: out, mappings };
+  return { redacted: out, mappings, detectionRan };
 }
 
 /** Restore original values (for cloud responses or locally-stored derivatives). */
