@@ -337,6 +337,10 @@ For maximum privacy, switch to **Local Mode** in Settings. This routes all AI re
 > [!IMPORTANT]
 > Local models are downloaded on demand from HuggingFace. No models are bundled in the installer. The download happens once and models are stored locally in your app data directory.
 
+### Dictation (Windows)
+
+Click the microphone in the message box to speak instead of typing. Speech is turned into text on your device by [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) (CC BY 4.0), run with [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), and placed in the message box for you to check; nothing is sent until you press Send. It understands 25 European languages and detects which one you speak. The first use asks before downloading about 760 MB, or 18 MB if the model is already in your Hugging Face cache, for example from the Handy app. Dictation is not available on macOS yet.
+
 ### When to use which mode
 
 | Scenario | Recommended Mode |

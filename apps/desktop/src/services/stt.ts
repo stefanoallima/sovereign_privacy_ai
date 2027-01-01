@@ -1,234 +1,83 @@
 /**
- * STT Service - Uses Whisper via Tauri backend when available,
- * falls back to Web Speech API in browser.
+ * Dictation. Audio is recorded here and transcribed by Parakeet on this
+ * machine. There is deliberately no fallback to the browser's speech
+ * recognition, because that can send audio to a third party.
  */
 
-import { invoke } from "@tauri-apps/api/core";
-
-export interface SttConfig {
-  model_name: string;
-  language: string;
-  translate: boolean;
-}
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 export interface SttStatus {
-  whisper_installed: boolean;
-  model_installed: boolean;
-  current_config: SttConfig;
-  is_transcribing: boolean;
+  /** False where there is no engine for this system (macOS for now). */
+  supported: boolean;
+  installed: boolean;
+  /** Still to download: less if another app already has the model. */
+  downloadBytes: number;
 }
 
-// Check if we're running in Tauri (v2 compatible)
-const isTauri = () => {
-  const hasTauri = typeof window !== "undefined" && "__TAURI__" in window;
-  const hasTauriInternals = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-  const result = hasTauri || hasTauriInternals;
-  return result;
-};
-
-/**
- * Get STT status from Tauri backend
- */
 export async function getSttStatus(): Promise<SttStatus | null> {
-  if (!isTauri()) {
-    return null;
-  }
-
   try {
-    const status = await invoke<SttStatus>("stt_get_status");
-    return status;
-  } catch (error) {
-    console.error("[STT] Failed to get STT status:", error);
+    return await invoke<SttStatus | null>("stt_get_status");
+  } catch {
     return null;
   }
 }
 
-/**
- * Initialize STT (downloads Whisper and model if needed)
- */
-export async function initializeStt(): Promise<SttStatus | null> {
-  if (!isTauri()) return null;
-
-  try {
-    return await invoke<SttStatus>("stt_initialize");
-  } catch (error) {
-    console.error("Failed to initialize STT:", error);
-    return null;
-  }
+/** Download the engine and model. Call only after the user agreed to it. */
+export async function installStt(onPercent: (percent: number) => void): Promise<void> {
+  const onProgress = new Channel<number>();
+  onProgress.onmessage = onPercent;
+  await invoke("stt_install", { onProgress });
 }
 
-/**
- * Transcribe audio using Whisper
- * @param audioBase64 Base64 encoded WAV audio
- */
-export async function transcribe(audioBase64: string): Promise<string | null> {
-  if (!isTauri()) {
-    return null; // Will use Web Speech API fallback
-  }
+/** Empty string if nothing was said. */
+export const transcribe = (audioBase64: string) =>
+  invoke<string>("stt_transcribe", { audioBase64 });
 
-  try {
-    return await invoke<string>("stt_transcribe", { audioBase64 });
-  } catch (error) {
-    console.error("Whisper transcription failed:", error);
-    return null;
-  }
-}
-
-/**
- * Check if currently transcribing
- */
-export async function isTranscribing(): Promise<boolean> {
-  if (!isTauri()) return false;
-
-  try {
-    return await invoke<boolean>("stt_is_transcribing");
-  } catch (error) {
-    console.error("Failed to check transcribing status:", error);
-    return false;
-  }
-}
-
-/**
- * Set STT configuration
- */
-export async function setSttConfig(
-  modelName: string,
-  language: string = "en",
-  translate: boolean = false
-): Promise<boolean> {
-  if (!isTauri()) return false;
-
-  try {
-    await invoke("stt_set_config", {
-      modelName,
-      language,
-      translate,
-    });
-    return true;
-  } catch (error) {
-    console.error("Failed to set STT config:", error);
-    return false;
-  }
-}
-
-/**
- * Download a specific model
- */
-export async function downloadModel(modelName: string): Promise<boolean> {
-  if (!isTauri()) return false;
-
-  try {
-    await invoke("stt_download_model", { modelName });
-    return true;
-  } catch (error) {
-    console.error("Failed to download model:", error);
-    return false;
-  }
-}
-
-// ============ Audio Recording Utilities ============
-// Uses Web Audio API to capture raw PCM samples directly (avoids webm decoding issues)
+// ---- Recording ----
 
 let audioContext: AudioContext | null = null;
 let mediaStream: MediaStream | null = null;
 let scriptProcessor: ScriptProcessorNode | null = null;
 let audioSamples: Float32Array[] = [];
-let isRecording = false;
 
-/**
- * Start recording audio from microphone using Web Audio API
- */
-export async function startRecording(): Promise<boolean> {
+/** Start recording from the microphone. Throws if access is refused. */
+export async function startRecording(): Promise<void> {
+  cleanup();
+  mediaStream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+  });
   try {
-
-    // Get microphone stream
-    mediaStream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        sampleRate: 16000,
-        echoCancellation: true,
-        noiseSuppression: true,
-      }
-    });
-
-    // Create audio context at 16kHz for Whisper
+    // The model needs 16 kHz; the browser resamples the microphone for us.
     audioContext = new AudioContext({ sampleRate: 16000 });
     const source = audioContext.createMediaStreamSource(mediaStream);
-
-    // Use ScriptProcessorNode to capture raw PCM samples
-    // Buffer size of 4096 samples
     scriptProcessor = audioContext.createScriptProcessor(4096, 1, 1);
-    audioSamples = [];
-    isRecording = true;
-
     scriptProcessor.onaudioprocess = (event) => {
-      if (!isRecording) return;
-
-      // Get input samples and make a copy
-      const inputData = event.inputBuffer.getChannelData(0);
-      const samples = new Float32Array(inputData.length);
-      samples.set(inputData);
-      audioSamples.push(samples);
+      audioSamples.push(new Float32Array(event.inputBuffer.getChannelData(0)));
     };
-
-    // Connect the nodes
     source.connect(scriptProcessor);
     scriptProcessor.connect(audioContext.destination);
-
-    return true;
   } catch (error) {
-    console.error("[STT] Failed to start recording:", error);
-    return false;
+    cleanup();
+    throw error;
   }
 }
 
-/**
- * Stop recording and get audio as base64 WAV
- */
+/** Stop and return the recording as base64 WAV, or null if there is none. */
 export async function stopRecording(): Promise<string | null> {
-
-  if (!isRecording || audioSamples.length === 0) {
-    console.error("[STT] No audio recorded");
-    cleanup();
-    return null;
+  const samples = new Float32Array(audioSamples.reduce((n, a) => n + a.length, 0));
+  let offset = 0;
+  for (const chunk of audioSamples) {
+    samples.set(chunk, offset);
+    offset += chunk.length;
   }
-
-  isRecording = false;
-
-  try {
-    // Combine all audio samples
-    const totalLength = audioSamples.reduce((acc, arr) => acc + arr.length, 0);
-
-    if (totalLength === 0) {
-      console.error("[STT] No audio samples captured");
-      cleanup();
-      return null;
-    }
-
-    const combined = new Float32Array(totalLength);
-    let offset = 0;
-    for (const samples of audioSamples) {
-      combined.set(samples, offset);
-      offset += samples.length;
-    }
-
-    // Get the actual sample rate used
-    const sampleRate = audioContext?.sampleRate || 16000;
-
-    // Encode as WAV
-    const wavBuffer = encodeWav(combined, sampleRate);
-    const wavBlob = new Blob([wavBuffer], { type: "audio/wav" });
-    const base64 = await blobToBase64(wavBlob);
-
-
-    cleanup();
-    return base64;
-  } catch (error) {
-    console.error("[STT] Failed to process audio:", error);
-    cleanup();
-    return null;
-  }
+  const sampleRate = audioContext?.sampleRate ?? 16000;
+  cleanup();
+  if (samples.length === 0) return null;
+  return blobToBase64(new Blob([encodeWav(samples, sampleRate)], { type: "audio/wav" }));
 }
+
+/** Stop and throw the recording away. */
+export const cancelRecording = () => cleanup();
 
 /**
  * Cleanup audio resources
@@ -239,7 +88,7 @@ function cleanup() {
     scriptProcessor = null;
   }
   if (audioContext) {
-    audioContext.close();
+    void audioContext.close();
     audioContext = null;
   }
   if (mediaStream) {
@@ -247,13 +96,12 @@ function cleanup() {
     mediaStream = null;
   }
   audioSamples = [];
-  isRecording = false;
 }
 
 /**
  * Encode samples as WAV
  */
-function encodeWav(samples: Float32Array, sampleRate: number): ArrayBuffer {
+export function encodeWav(samples: Float32Array, sampleRate: number): ArrayBuffer {
   const buffer = new ArrayBuffer(44 + samples.length * 2);
   const view = new DataView(buffer);
 

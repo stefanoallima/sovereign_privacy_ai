@@ -15,6 +15,7 @@ import { BRAND_DEFAULTS } from "@/config/defaults";
 import type { PrivacyStatus } from "@/hooks/usePrivacyChat";
 import type { FileAttachment, Persona } from "@/types";
 import { AttachmentButton } from "./AttachmentButton";
+import { DictationButton } from "./DictationButton";
 
 export interface ChatComposerHandle {
   setInput: (value: string) => void;
@@ -72,6 +73,11 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(
     const [cursorPosition, setCursorPosition] = useState(0);
     const [mentionedPersonas, setMentionedPersonas] = useState<string[]>([]);
     const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+    const insertDictation = useCallback((text: string) => {
+      setInput((cur) => (cur && !/\s$/.test(cur) ? `${cur} ${text}` : cur + text));
+      textareaRef.current?.focus();
+    }, []);
 
     const localModeModel = useSettingsStore((s) => s.settings.localModeModel);
     const hybridModeModel = useSettingsStore((s) => s.settings.hybridModeModel);
@@ -539,6 +545,7 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(
                   onError={onAttachmentError}
                   disabled={isLoading}
                 />
+                <DictationButton onText={insertDictation} disabled={isLoading} />
 
                 <button
                   onClick={() => void triggerSend()}
