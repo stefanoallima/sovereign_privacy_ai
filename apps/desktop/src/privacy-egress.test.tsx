@@ -310,6 +310,7 @@ describe("personal data is removed before the cloud", () => {
     expect(wire()).not.toContain(NAME);
     expect(wire()).not.toContain("<0>");
     expect(wire()).toContain(`<${count - 1}>`);
+    expect(chat.privacyStatus.explanation).toMatch(/oldest parts were left out/);
   });
 
   it("attributes-only mode sends no earlier messages or documents", async () => {

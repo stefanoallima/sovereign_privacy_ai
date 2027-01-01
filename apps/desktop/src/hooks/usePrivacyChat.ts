@@ -1252,9 +1252,13 @@ export function usePrivacyChat() {
         mode: "idle",
         icon: "✓",
         label: "Complete",
-        explanation: payload.detectionRan
-          ? "Message sent after removing personal data"
-          : "Message sent. Only known terms were removed: Privacy Shield is not installed.",
+        explanation:
+          (payload.detectionRan
+            ? "Message sent after removing personal data."
+            : "Message sent. Only known terms were removed: Privacy Shield is not installed.") +
+          (payload.withheld.unchecked > 0
+            ? ` This chat is too long to check in full, so the oldest parts were left out (${payload.withheld.unchecked}).`
+            : ""),
         hadFallback: false,
       });
     } catch (error) {
