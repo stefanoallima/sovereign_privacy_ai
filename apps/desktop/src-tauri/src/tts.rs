@@ -392,8 +392,7 @@ impl PiperTts {
 
             let output_path = temp_dir.path().join(format!("sentence_{}.wav", i));
 
-            println!("[TTS] Synthesizing sentence {}/{}: '{}'", i + 1, sentences.len(),
-                if sentence.len() > 50 { &sentence[..50] } else { sentence });
+            println!("[TTS] Synthesizing sentence {}/{}", i + 1, sentences.len());
 
             // Synthesize this sentence
             if let Err(e) = self.synthesize_sentence(sentence, &output_path) {

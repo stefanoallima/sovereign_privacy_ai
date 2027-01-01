@@ -169,17 +169,14 @@ function speakWithWebSpeech(text: string): Promise<boolean> {
 
     // Try to get a good voice
     const voices = window.speechSynthesis.getVoices();
-    const preferredVoice = voices.find(
-      (v) =>
-        v.name.includes("Microsoft David") ||
-        v.name.includes("Microsoft Zira") ||
-        v.name.includes("Google") ||
-        (v.lang.startsWith("en") && v.localService)
-    );
-
-    if (preferredVoice) {
-      utterance.voice = preferredVoice;
+    // Online voices send the text to their vendor.
+    const local = voices.filter((v) => v.localService);
+    const voice = local.find((v) => v.lang.startsWith("en")) ?? local[0];
+    if (!voice) {
+      resolve(false);
+      return;
     }
+    utterance.voice = voice;
 
     utterance.rate = 1.0;
     utterance.pitch = 1.0;

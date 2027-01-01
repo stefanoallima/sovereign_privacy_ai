@@ -337,6 +337,10 @@ For maximum privacy, switch to **Local Mode** in Settings. This routes all AI re
 > [!IMPORTANT]
 > Local models are downloaded on demand from HuggingFace. No models are bundled in the installer. The download happens once and models are stored locally in your app data directory.
 
+### Dictation (Windows)
+
+Click the microphone in the message box to speak instead of typing. Speech is turned into text on your device by [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and placed in the message box for you to check; nothing is sent until you press Send. The language is detected automatically. The first use asks before downloading about 68 MB. Dictation is not available on macOS yet, because whisper.cpp publishes no command-line build for it.
+
 ### When to use which mode
 
 | Scenario | Recommended Mode |

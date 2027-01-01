@@ -49,8 +49,6 @@ mod key_rotation;
 use commands::DbState;
 use tts::PiperTts;
 use tts_commands::TtsState;
-use stt::WhisperStt;
-use stt_commands::SttState;
 use inference::LocalInference;
 use inference_commands::{InferenceState, LlamaBackendState};
 use ollama::OllamaClient;
@@ -164,11 +162,6 @@ pub fn run() {
     // Initialize TTS (non-fatal — voice features degrade gracefully if this fails)
     let tts = PiperTts::new()
         .map_err(|e| eprintln!("[startup] TTS unavailable: {e}"))
-        .ok();
-
-    // Initialize STT (non-fatal — voice features degrade gracefully if this fails)
-    let stt = WhisperStt::new()
-        .map_err(|e| eprintln!("[startup] STT unavailable: {e}"))
         .ok();
 
     // Initialize inference backend
@@ -288,7 +281,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(DbState(Arc::new(Mutex::new(conn))))
         .manage(TtsState(Mutex::new(tts)))
-        .manage(SttState(Mutex::new(stt)))
         .manage(inference_state)
         .manage(llama_backend_state)
         .manage(encryption_key.clone())
@@ -346,11 +338,8 @@ pub fn run() {
             tts_commands::tts_download_voice,
             // STT
             stt_commands::stt_get_status,
-            stt_commands::stt_initialize,
+            stt_commands::stt_install,
             stt_commands::stt_transcribe,
-            stt_commands::stt_is_transcribing,
-            stt_commands::stt_set_config,
-            stt_commands::stt_download_model,
             // Inference (backward-compatible command names + new commands)
             inference_commands::ollama_is_available,
             inference_commands::extract_pii_from_document,
