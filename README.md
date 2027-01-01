@@ -339,7 +339,7 @@ For maximum privacy, switch to **Local Mode** in Settings. This routes all AI re
 
 ### Dictation (Windows)
 
-Click the microphone in the message box to speak instead of typing. Speech is turned into text on your device by [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and placed in the message box for you to check; nothing is sent until you press Send. The language is detected automatically. The first use asks before downloading about 68 MB. Dictation is not available on macOS yet, because whisper.cpp publishes no command-line build for it.
+Click the microphone in the message box to speak instead of typing. Speech is turned into text on your device by [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) (CC BY 4.0), run with [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), and placed in the message box for you to check; nothing is sent until you press Send. It understands 25 European languages and detects which one you speak. The first use asks before downloading about 760 MB, or 18 MB if the model is already in your Hugging Face cache, for example from the Handy app. Dictation is not available on macOS yet.
 
 ### When to use which mode
 

@@ -1,5 +1,5 @@
 /**
- * Dictation. Audio is recorded here and transcribed by whisper.cpp on this
+ * Dictation. Audio is recorded here and transcribed by Parakeet on this
  * machine. There is deliberately no fallback to the browser's speech
  * recognition, because that can send audio to a third party.
  */
@@ -10,6 +10,7 @@ export interface SttStatus {
   /** False where there is no engine for this system (macOS for now). */
   supported: boolean;
   installed: boolean;
+  /** Still to download: less if another app already has the model. */
   downloadBytes: number;
 }
 
@@ -46,7 +47,7 @@ export async function startRecording(): Promise<void> {
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
   });
   try {
-    // Whisper needs 16 kHz; the browser resamples the microphone for us.
+    // The model needs 16 kHz; the browser resamples the microphone for us.
     audioContext = new AudioContext({ sampleRate: 16000 });
     const source = audioContext.createMediaStreamSource(mediaStream);
     scriptProcessor = audioContext.createScriptProcessor(4096, 1, 1);
