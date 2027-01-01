@@ -19,6 +19,7 @@ import type { GlinerEntity } from "@/services/cloud-redaction";
 import {
   buildCloudPayload,
   messageText,
+  OPTIONAL_SECTIONS,
   shareableCanvasDocs,
   toChatMessages,
   withMessage,
@@ -1294,7 +1295,9 @@ export function usePrivacyChat() {
 
       if (requiresDetection(targetPersona) && !payload.detectionRan) {
         block(
-          `${targetPersona.name} only sends a message after checking it for personal data, and that check could not run.\n\nOpen **Settings → Privacy & Local → Privacy Guard** and download a model, then send your message again.`,
+          payload.messageTooLong
+            ? `This message is too long to check for personal data, and ${targetPersona.name} only sends checked messages.\n\nSplit it into shorter messages and try again.`
+            : `${targetPersona.name} only sends a message after checking it for personal data, and that check could not run.\n\nOpen **Settings → Privacy & Local → Privacy Guard** and download a model, then send your message again.`,
           targetPersona
         );
         return;
@@ -1317,6 +1320,8 @@ export function usePrivacyChat() {
         }
         payload = withMessage(payload, processed.prompt);
         if (processed.content_mode === "attributes_only") {
+          // Only the attributes may leave: no earlier messages, documents or notes.
+          payload = withoutSections(payload, [...OPTIONAL_SECTIONS]);
           payload = {
             ...payload,
             taxGrounding: null,

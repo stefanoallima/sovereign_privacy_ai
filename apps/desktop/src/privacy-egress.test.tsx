@@ -38,6 +38,10 @@ vi.mock("@tauri-apps/api/core", () => {
           if (!S.rustPrepare) throw new Error("unknown command");
           const scan: number[] =
             a.scanIndices ?? (a.runGlinerOnIndex == null ? [] : [a.runGlinerOnIndex]);
+          const scans = scan.reduce(
+            (n, i) => n + Math.max(1, Math.ceil((a.messages[i].length - 256) / 5744)),
+            0
+          );
           const found = S.gliner && scan.some((i) => a.messages[i].includes(NAME));
           const known = a.terms.some((t: any) => t.value === NAME);
           const newTerms =
@@ -49,7 +53,7 @@ vi.mock("@tauri-apps/api/core", () => {
             redactionCount: 1,
             detectedEntities: [],
             newTerms,
-            glinerRan: S.gliner && scan.length > 0,
+            glinerRan: S.gliner && scan.length > 0 && scans <= 48,
           };
         }
         case "detect_pii_with_gliner": {
@@ -193,6 +197,24 @@ describe("nothing leaves the device when it must stay local", () => {
     }
   );
 
+  it("local-only advisors opened up by the old setup wizard are local again", async () => {
+    await setup("health-coach");
+    const { usePersonasStore } = (await import("@/stores")) as any;
+    const personas = usePersonasStore
+      .getState()
+      .personas.map((p: any) => ({ ...p, preferred_backend: "nebius" }));
+    localStorage.setItem(
+      "assistant-personas",
+      JSON.stringify({ state: { personas, selectedPersonaId: "health-coach" }, version: 3 })
+    );
+    await act(async () => void (await usePersonasStore.persist.rehydrate()));
+    const backend = (id: string) => usePersonasStore.getState().getPersonaById(id).preferred_backend;
+    expect(backend("legal-advisor-it")).toBe("normattiva");
+    expect(backend("career-coach")).toBe("nebius");
+    await send("I have diabetes");
+    expect(sent).toEqual([]);
+  });
+
   it("Local mode ignores an advisor's cloud delegation setting", async () => {
     const { usePersonasStore } = await setup("psychologist", { privacyMode: "local" });
     await act(async () => {
@@ -273,6 +295,35 @@ describe("personal data is removed before the cloud", () => {
     expect(useChatStore.getState().messages.c1.at(-1).content).toMatch(/Privacy Guard/);
   });
 
+  it.each([
+    ["many messages", 120, 20],
+    ["long messages", 20, 30_000],
+  ])("a long chat still works with a required advisor: %s", async (_name, count, size) => {
+    const history = Array.from({ length: count }, (_, i) =>
+      turn(`${i}`, i % 2 ? "assistant" : "user", `<${i}>${"x".repeat(size)}`, {
+        modelId: "minimax-m3.1-flash",
+      })
+    );
+    await setup("tax-accountant", { skipCloudReview: true }, history);
+    await send(`I am ${NAME}`);
+    expect(sent).toHaveLength(1);
+    expect(wire()).not.toContain(NAME);
+    expect(wire()).not.toContain("<0>");
+    expect(wire()).toContain(`<${count - 1}>`);
+  });
+
+  it("attributes-only mode sends no earlier messages or documents", async () => {
+    S.decision = { content_mode: "attributes_only", prompt: "income: middle" };
+    await setup("legal-advisor", { skipCloudReview: true }, [
+      turn("1", "user", "earlier words"),
+      turn("2", "assistant", "earlier answer", { modelId: "minimax-m3.1-flash" }),
+    ]);
+    await send("my own words");
+    expect(sent).toHaveLength(1);
+    expect(wire()).toContain("income: middle");
+    expect(wire()).not.toMatch(/earlier words|earlier answer|my own words/);
+  });
+
   it("the refused message is not sent later as history", async () => {
     S.gliner = false;
     const { usePersonasStore } = await setup("tax-accountant", { skipCloudReview: true });
@@ -305,6 +356,23 @@ describe("personal data is removed before the cloud", () => {
     expect(sent).toHaveLength(1);
     expect(chat.privacyStatus.explanation).toMatch(/not installed/);
   });
+});
+
+it("a chat pinned to a model that is no longer served moves to one that is", async () => {
+  const { useSettingsStore, useChatStore } = await setup("career-coach");
+  const { models, settings } = useSettingsStore.getState();
+  const gone = models.find((m: any) => m.isEnabled && m.id !== settings.defaultModelId);
+  await act(async () => {
+    useChatStore.setState({
+      conversations: useChatStore.getState().conversations.map((c: any) => ({ ...c, modelId: gone.id })),
+    });
+    useSettingsStore.getState().applyServedModels(
+      models.filter((m: any) => m.id !== gone.id).map((m: any) => m.apiModelId)
+    );
+  });
+  await send("hello");
+  expect(sent).toHaveLength(1);
+  expect(JSON.parse(sent[0].body).model).not.toBe(gone.apiModelId);
 });
 
 describe("review", () => {

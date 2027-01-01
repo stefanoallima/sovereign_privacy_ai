@@ -56,7 +56,15 @@ export interface CloudPayload {
   /** False when unknown personal data could not be looked for. */
   detectionRan: boolean;
   detectedEntities: GlinerEntity[];
-  withheld: { historyTurns: number; canvasDocs: number; cloudMemory: boolean };
+  withheld: {
+    historyTurns: number;
+    canvasDocs: number;
+    cloudMemory: boolean;
+    /** Items left out because there was too much text to check for personal data. */
+    unchecked: number;
+  };
+  /** The message alone is too long to check. */
+  messageTooLong: boolean;
   taxGrounding: Awaited<ReturnType<typeof getTaxGroundingContext>>;
 }
 
@@ -73,6 +81,30 @@ export interface PayloadInput {
   settings: AppSettings;
   /** Decides, once detection has run on the message, if the user will review. */
   willReview: (detectionRan: boolean) => boolean;
+}
+
+// Detection reads 6,000 characters at a time, overlapping by 256, at most 48 times
+// per send (MAX_WINDOWS in redaction_commands.rs).
+const MAX_SCANS = 48;
+const scansNeeded = (text: string) =>
+  text.length <= 6000 ? 1 : 1 + Math.ceil((text.length - 6000) / (6000 - 256));
+
+/** Drops the least important sections, oldest first, until all the rest can be checked. */
+function dropUncheckable<T extends { kind: SectionKind; content: string }>(
+  sections: T[],
+  isScanned: (s: T) => boolean
+): { kept: T[]; dropped: number } {
+  let scans = sections.filter(isScanned).reduce((n, s) => n + scansNeeded(s.content), 0);
+  const dropped = new Set<T>();
+  for (const kind of ["history", "canvas", "knowledge", "memory", "context"] as const) {
+    for (const s of sections) {
+      if (scans <= MAX_SCANS) break;
+      if (s.kind !== kind || !isScanned(s)) continue;
+      dropped.add(s);
+      scans -= scansNeeded(s.content);
+    }
+  }
+  return { kept: sections.filter((s) => !dropped.has(s)), dropped: dropped.size };
 }
 
 /** How often each placeholder occurs. Placeholders have no fixed format. */
@@ -236,16 +268,17 @@ export async function buildCloudPayload(input: PayloadInput): Promise<CloudPaylo
   // pointless in our own instructions, and optional for context if the user
   // turned that off (but never for an advisor that requires it).
   const scanAll = settings.autoRedactAllContent || persona?.anonymization_mode === "required";
-  const scanIndices = raw.flatMap((s, i) =>
-    s.kind === "message" || (scanAll && OPTIONAL_SECTIONS.has(s.kind)) ? [i] : []
-  );
+  const isScanned = (s: { kind: SectionKind }) =>
+    s.kind === "message" || (scanAll && OPTIONAL_SECTIONS.has(s.kind));
+  const { kept, dropped } = dropUncheckable(raw, isScanned);
+  const scanIndices = kept.flatMap((s, i) => (isScanned(s) ? [i] : []));
   const prepared = await prepareRedactedPayload(
-    raw.map((s) => s.content),
+    kept.map((s) => s.content),
     { scanIndices, useCache: !conversation?.isIncognito }
   );
 
   return {
-    sections: raw.map((s, i) => ({
+    sections: kept.map((s, i) => ({
       ...s,
       content: prepared.messages[i],
       redactions: countRedactions(prepared.messages[i], prepared.mappings),
@@ -258,7 +291,9 @@ export async function buildCloudPayload(input: PayloadInput): Promise<CloudPaylo
       historyTurns,
       canvasDocs: canvas.withheld,
       cloudMemory: cloudMemoryWithheld,
+      unchecked: dropped,
     },
+    messageTooLong: scansNeeded(content) > MAX_SCANS,
     taxGrounding,
   };
 }

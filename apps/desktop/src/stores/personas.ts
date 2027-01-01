@@ -1031,9 +1031,25 @@ export const usePersonasStore = create<PersonasStore>()(
     }),
     {
       name: "assistant-personas",
-      version: 3, // v3: add batch 2 personas (real-estate-advisor, cybersecurity-advisor, immigration-visa-advisor) and merge with existing custom personas
-      migrate: (persisted: unknown) => {
+      version: 4, // v4: undo setup choices that sent local-only advisors to the cloud; v3: add batch 2 personas (real-estate-advisor, cybersecurity-advisor, immigration-visa-advisor) and merge with existing custom personas
+      migrate: (persisted: unknown, version: number) => {
         const p = persisted as Partial<{ personas: Persona[]; selectedPersonaId: string | null }>;
+
+        if (version === 3) {
+          // The setup wizard used to overwrite the backend of every advisor, which
+          // sent Health Coach and Cybersecurity Advisor chats to the cloud and
+          // disconnected the Normattiva advisor.
+          const personas = (p?.personas ?? DEFAULT_PERSONAS).map((persona) => {
+            const original = DEFAULT_PERSONAS.find((d) => d.id === persona.id);
+            const fixed =
+              persona.isBuiltIn &&
+              (original?.preferred_backend === "ollama" ||
+                original?.preferred_backend === "normattiva");
+            return fixed ? { ...persona, preferred_backend: original.preferred_backend } : persona;
+          });
+          return { personas, selectedPersonaId: p?.selectedPersonaId ?? "psychologist" };
+        }
+
         const oldPersonas = p?.personas ?? [];
 
         // Get custom personas from old state (those with isBuiltIn: false)
