@@ -704,6 +704,7 @@ pub async fn add_custom_model(
         intelligence_tier: intelligence_tier.unwrap_or_else(|| "high".into()),
         is_downloaded: false,
         local_path: None,
+        extra_files: vec![],
     };
 
     // Load existing, check for duplicates, append, save

@@ -27,12 +27,22 @@ static LLAMA_BACKEND: OnceLock<LlamaBackendInit> = OnceLock::new();
 // Model registry — all available local GGUF models
 // ---------------------------------------------------------------------------
 
+/// A further file some models need next to the main one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtraModelFile {
+    pub filename: String,
+    pub url: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalModelInfo {
     pub id: String,
     pub name: String,
     pub filename: String,
     pub url: String,
+    /// Everything the model downloads, extra files included
     pub size_bytes: u64,
     pub ctx_size: u32,
     pub description: String,
@@ -44,6 +54,8 @@ pub struct LocalModelInfo {
     /// Absolute path when downloaded
     #[serde(default)]
     pub local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_files: Vec<ExtraModelFile>,
 }
 
 /// Static registry of available models (smallest → largest).
@@ -61,6 +73,7 @@ pub fn local_model_registry() -> Vec<LocalModelInfo> {
             intelligence_tier: "good".into(),
             is_downloaded: false,
             local_path: None,
+            extra_files: vec![],
         },
         LocalModelInfo {
             id: "qwen3-1.7b".into(),
@@ -74,6 +87,7 @@ pub fn local_model_registry() -> Vec<LocalModelInfo> {
             intelligence_tier: "high".into(),
             is_downloaded: false,
             local_path: None,
+            extra_files: vec![],
         },
         LocalModelInfo {
             id: "qwen3-4b".into(),
@@ -87,6 +101,7 @@ pub fn local_model_registry() -> Vec<LocalModelInfo> {
             intelligence_tier: "high".into(),
             is_downloaded: false,
             local_path: None,
+            extra_files: vec![],
         },
         LocalModelInfo {
             id: "gemma4-e2b".into(),
@@ -100,6 +115,7 @@ pub fn local_model_registry() -> Vec<LocalModelInfo> {
             intelligence_tier: "high".into(),
             is_downloaded: false,
             local_path: None,
+            extra_files: vec![],
         },
         LocalModelInfo {
             id: "gemma4-e4b".into(),
@@ -113,6 +129,7 @@ pub fn local_model_registry() -> Vec<LocalModelInfo> {
             intelligence_tier: "very-high".into(),
             is_downloaded: false,
             local_path: None,
+            extra_files: vec![],
         },
         LocalModelInfo {
             id: "qwen3-8b".into(),
@@ -126,19 +143,30 @@ pub fn local_model_registry() -> Vec<LocalModelInfo> {
             intelligence_tier: "very-high".into(),
             is_downloaded: false,
             local_path: None,
+            extra_files: vec![],
         },
         LocalModelInfo {
             id: "qwen4-35b".into(),
             name: "Qwen4 35B (Workstation)".into(),
-            filename: "Qwen4-35B-A3B-Q4_K_M.gguf".into(),
-            url: "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-Q4_K_M.gguf".into(),
-            size_bytes: 37_308_182_816,
+            // The experts are quantized tensor by tensor (GSQ-RCO), which its authors
+            // measured at the unquantized model's quality.
+            filename: "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf".into(),
+            url: "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf".into(),
+            size_bytes: 15_537_914_144 + 11_520_258_240,
             ctx_size: 32768,
-            description: "Strongest local model, for powerful computers. Needs 64 GB RAM and 40 GB of disk.".into(),
+            description: "Strongest local model, for powerful computers. Needs 32 GB RAM and 28 GB of disk.".into(),
             speed_tier: "slow".into(),
             intelligence_tier: "very-high".into(),
             is_downloaded: false,
             local_path: None,
+            // A lookup table that llama.cpp reads from disk a few rows at a time. It finds
+            // the file by this name; the table is the same in every build of the model.
+            extra_files: vec![ExtraModelFile {
+                filename: "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf".into(),
+                url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf".into(),
+                size_bytes: 11_520_258_240,
+                sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4".into(),
+            }],
         },
     ]
 }
@@ -989,6 +1017,12 @@ impl LlamaCppBackend {
         path.exists() && path.metadata().map(|m| m.len() > 1_000_000).unwrap_or(false)
     }
 
+    /// Whether every file of the model is in place.
+    fn is_model_downloaded(&self, model: &LocalModelInfo) -> bool {
+        self.is_file_downloaded(&model.filename)
+            && model.extra_files.iter().all(|f| self.is_file_downloaded(&f.filename))
+    }
+
     /// List all models with their download status populated.
     /// Merges hardcoded registry with user-added custom models.
     pub fn list_models(&self) -> Vec<LocalModelInfo> {
@@ -996,8 +1030,7 @@ impl LlamaCppBackend {
             .into_iter()
             .map(|mut m| {
                 let path = self.model_path(&m.filename);
-                m.is_downloaded =
-                    path.exists() && path.metadata().map(|md| md.len() > 1_000_000).unwrap_or(false);
+                m.is_downloaded = self.is_model_downloaded(&m);
                 if m.is_downloaded {
                     m.local_path = Some(path.to_string_lossy().into_owned());
                 }
@@ -1008,8 +1041,7 @@ impl LlamaCppBackend {
         if let Ok(custom) = CustomModelStore::load(&self.models_dir) {
             for mut m in custom {
                 let path = self.model_path(&m.filename);
-                m.is_downloaded =
-                    path.exists() && path.metadata().map(|md| md.len() > 1_000_000).unwrap_or(false);
+                m.is_downloaded = self.is_model_downloaded(&m);
                 if m.is_downloaded {
                     m.local_path = Some(path.to_string_lossy().into_owned());
                 }
@@ -1058,34 +1090,39 @@ impl LlamaCppBackend {
             .find(|m| m.id == model_id)
             .ok_or_else(|| InferenceError::ModelNotFound(format!("Unknown model: {}", model_id)))?;
 
-        let path = self.model_path(&info.filename);
-        if path.exists() && path.metadata().map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        if self.is_model_downloaded(info) {
             info!("Model {} already downloaded", model_id);
             return Ok(());
         }
 
-        let url = info.url.clone();
-        let expected_size = info.size_bytes;
-        let sha256 = known_sha256(model_id);
+        let extra_size: u64 = info.extra_files.iter().map(|f| f.size_bytes).sum();
+        let mut files = vec![ModelDownload {
+            url: info.url.clone(),
+            size: info.size_bytes.saturating_sub(extra_size),
+            sha256: known_sha256(model_id).map(String::from),
+            dest: self.model_path(&info.filename),
+        }];
+        files.extend(info.extra_files.iter().map(|f| ModelDownload {
+            url: f.url.clone(),
+            size: f.size_bytes,
+            sha256: Some(f.sha256.clone()),
+            dest: self.model_path(&f.filename),
+        }));
         let progress = self.download_progress.clone();
-        let path_clone = path.clone();
 
-        eprintln!("[llama] downloading model {} from {}", model_id, url);
+        eprintln!("[llama] downloading model {} from {}", model_id, info.url);
         progress.store(0, Ordering::Relaxed);
 
         tokio::task::spawn_blocking(move || -> Result<(), InferenceError> {
-            download_resumable(&url, expected_size, sha256, &path_clone, |pct| {
-                progress.store(pct, Ordering::Relaxed)
-            })
-            .map_err(InferenceError::DownloadFailed)?;
-
+            download_files(&files, |pct| progress.store(pct, Ordering::Relaxed))
+                .map_err(InferenceError::DownloadFailed)?;
             progress.store(100, Ordering::Relaxed);
-            info!("Model download complete: {}", path_clone.display());
             Ok(())
         })
         .await
         .map_err(|e| InferenceError::DownloadFailed(format!("Task join error: {}", e)))??;
 
+        info!("Model download complete: {}", model_id);
         Ok(())
     }
 
@@ -1097,11 +1134,15 @@ impl LlamaCppBackend {
             .find(|m| m.id == model_id)
             .ok_or_else(|| InferenceError::ModelNotFound(format!("Unknown model: {}", model_id)))?;
 
-        let path = self.model_path(&info.filename);
-        if path.exists() {
-            std::fs::remove_file(&path)
-                .map_err(|e| InferenceError::DownloadFailed(format!("Failed to delete model: {}", e)))?;
-            eprintln!("[llama] deleted model {}", model_id);
+        let extra = info.extra_files.iter().map(|f| &f.filename);
+        for filename in std::iter::once(&info.filename).chain(extra) {
+            let path = self.model_path(filename);
+            if path.exists() {
+                std::fs::remove_file(&path).map_err(|e| {
+                    InferenceError::DownloadFailed(format!("Failed to delete model: {}", e))
+                })?;
+                eprintln!("[llama] deleted {}", path.display());
+            }
         }
         Ok(())
     }
@@ -1154,7 +1195,7 @@ impl LlamaCppBackend {
         })?;
 
         let model_path = self.model_path(&info.filename);
-        if !model_path.exists() {
+        if !self.is_model_downloaded(&info) {
             return Err(InferenceError::ModelNotFound(format!(
                 "Model file not found: {}. Download it first.",
                 model_path.display()
@@ -1298,21 +1339,20 @@ impl LlamaCppBackend {
 /// Published checksums. Models without one are checked by size only.
 fn known_sha256(model_id: &str) -> Option<&'static str> {
     match model_id {
-        "qwen4-35b" => Some("e460b427a02773d2efb8f7c267460763333991ef46fb7e6db632894f7a2da3e7"),
+        "qwen4-35b" => Some("6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"),
         _ => None,
     }
 }
 
-/// Download `url` to `dest`, which appears only once the file is complete. What was
-/// already downloaded is kept after a failure, and the next attempt continues there.
-fn download_resumable(
-    url: &str,
-    expected_size: u64,
-    sha256: Option<&str>,
-    dest: &Path,
-    progress: impl Fn(u8),
-) -> Result<(), String> {
-    use std::io::{Read, Write};
+struct ModelDownload {
+    url: String,
+    size: u64,
+    sha256: Option<String>,
+    dest: PathBuf,
+}
+
+/// Download the files of one model that are not there yet. Progress covers all of them.
+fn download_files(files: &[ModelDownload], progress: impl Fn(u8)) -> Result<(), String> {
     // Two downloads adding to the same partial file would corrupt it.
     static DOWNLOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _only_one = match DOWNLOADING.try_lock() {
@@ -1322,8 +1362,47 @@ fn download_resumable(
             return Err("Another model is already downloading.".into())
         }
     };
-    let part = dest.with_extension("gguf.downloading");
-    let have = part.metadata().map(|m| m.len()).unwrap_or(0);
+    let total = files.iter().map(|f| f.size).sum::<u64>().max(1) as f64;
+    let mut before = 0;
+    for (i, file) in files.iter().enumerate() {
+        if !file.dest.exists() {
+            // What the files after this one still need on disk.
+            let later = files[i + 1..]
+                .iter()
+                .filter(|f| !f.dest.exists())
+                .map(|f| f.size.saturating_sub(partial_size(&f.dest)))
+                .sum();
+            download_resumable(&file.url, file.size, file.sha256.as_deref(), &file.dest, later, |pct| {
+                let done = before as f64 + file.size as f64 * pct as f64 / 100.0;
+                progress((done / total * 100.0).min(99.0) as u8)
+            })?;
+        }
+        before += file.size;
+    }
+    Ok(())
+}
+
+fn partial_path(dest: &Path) -> PathBuf {
+    dest.with_extension("gguf.downloading")
+}
+
+fn partial_size(dest: &Path) -> u64 {
+    partial_path(dest).metadata().map(|m| m.len()).unwrap_or(0)
+}
+
+/// Download `url` to `dest`, which appears only once the file is complete. What was
+/// already downloaded is kept after a failure, and the next attempt continues there.
+fn download_resumable(
+    url: &str,
+    expected_size: u64,
+    sha256: Option<&str>,
+    dest: &Path,
+    also_needed: u64,
+    progress: impl Fn(u8),
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let part = partial_path(dest);
+    let have = partial_size(dest);
 
     // The timeout applies to each read, so it only ends a stalled connection.
     let client = reqwest::blocking::Client::builder()
@@ -1364,7 +1443,7 @@ fn download_resumable(
     if let Ok(free) = fs4::available_space(folder) {
         // A partial file that is about to be overwritten gives its space back.
         let free = if resumed { free } else { free + have };
-        let needed = total.saturating_sub(done) + 1_000_000_000;
+        let needed = total.saturating_sub(done) + also_needed + 1_000_000_000;
         if free < needed {
             return Err(format!(
                 "Not enough disk space: {:.0} GB needed, {:.0} GB free.",
@@ -1733,7 +1812,7 @@ mod tests {
 
         let sha = format!("{:x}", Sha256::digest(&body));
         let get = |cut, sha: &str| {
-            download_resumable(&serve(body.clone(), cut), 0, Some(sha), &dest, |_| {})
+            download_resumable(&serve(body.clone(), cut), 0, Some(sha), &dest, 0, |_| {})
         };
 
         assert!(get(Some(40_000), &sha).is_err());
@@ -1754,6 +1833,28 @@ mod tests {
         std::fs::remove_file(&dest).unwrap();
         assert!(get(None, "0000").is_err());
         assert!(!dest.exists() && !part.exists());
+    }
+
+    #[test]
+    fn downloads_only_the_missing_files_of_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = vec![7u8; 50_000];
+        let file = |name: &str, url: String| ModelDownload {
+            url,
+            size: 50_000,
+            sha256: Some(format!("{:x}", Sha256::digest(&body))),
+            dest: dir.path().join(name),
+        };
+        std::fs::write(dir.path().join("a.gguf"), &body).unwrap();
+        let files = [
+            file("a.gguf", "http://127.0.0.1:1/never-asked".into()),
+            file("b.gguf", serve(body.clone(), None)),
+        ];
+        let seen = std::cell::RefCell::new(vec![]);
+        download_files(&files, |pct| seen.borrow_mut().push(pct)).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("b.gguf")).unwrap(), body);
+        // The first file already counts for half.
+        assert!(!seen.borrow().is_empty() && seen.borrow().iter().all(|p| *p >= 50), "{seen:?}");
     }
 
     /// Checks that this llama.cpp knows a model's architecture and tokenizer without
@@ -1884,6 +1985,7 @@ mod tests {
             intelligence_tier: "high".into(),
             is_downloaded: false,
             local_path: None,
+            extra_files: vec![],
         }];
         CustomModelStore::save(&dir, &test_models).unwrap();
 
