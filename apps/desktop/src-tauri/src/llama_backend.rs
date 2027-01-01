@@ -1325,11 +1325,10 @@ fn download_resumable(
     let part = dest.with_extension("gguf.downloading");
     let have = part.metadata().map(|m| m.len()).unwrap_or(0);
 
-    // The limit covers the whole download, so allow for slow connections.
-    let limit = Duration::from_secs(7200.max(expected_size / 500_000));
+    // The timeout applies to each read, so it only ends a stalled connection.
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(30))
-        .timeout(limit)
+        .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
     let mut request = client.get(url);
@@ -1340,7 +1339,16 @@ fn download_resumable(
         .send()
         .map_err(|e| format!("Download request failed: {e}"))?;
     if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        // The partial file doesn't belong to this download. Start again next time.
+        // "bytes */SIZE": the file was already complete, e.g. the app was closed
+        // while checking it.
+        let size = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()?.rsplit('/').next()?.parse().ok());
+        if size == Some(have) {
+            return install_download(&part, dest, sha256);
+        }
+        // Otherwise the partial file doesn't belong to this download.
         let _ = std::fs::remove_file(&part);
         return Err("The partial download was unusable and was removed. Please try again.".into());
     }
@@ -1393,17 +1401,22 @@ fn download_resumable(
     if remaining.is_some() && done != total {
         return Err("Download interrupted, try again to continue.".into());
     }
+    install_download(&part, dest, sha256)
+}
+
+/// Check a complete download and put it in place.
+fn install_download(part: &Path, dest: &Path, sha256: Option<&str>) -> Result<(), String> {
     if let Some(expected) = sha256 {
-        let mut file = std::fs::File::open(&part).map_err(|e| e.to_string())?;
+        let mut file = std::fs::File::open(part).map_err(|e| e.to_string())?;
         let mut hasher = Sha256::new();
         std::io::copy(&mut file, &mut hasher).map_err(|e| e.to_string())?;
         drop(file);
         if format!("{:x}", hasher.finalize()) != expected {
-            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(part);
             return Err("The downloaded file was damaged and was removed. Please try again.".into());
         }
     }
-    std::fs::rename(&part, dest).map_err(|e| format!("Failed to rename temp file: {e}"))
+    std::fs::rename(part, dest).map_err(|e| format!("Failed to rename temp file: {e}"))
 }
 
 /// Extract the first complete JSON object from text
@@ -1699,6 +1712,11 @@ mod tests {
                 .nth(1)
                 .and_then(|r| r.split('-').next())
                 .map_or(0, |v| v.parse().unwrap());
+            if from >= body.len() {
+                let size = body.len();
+                write!(s, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\n\r\n").unwrap();
+                return;
+            }
             let status = if from > 0 { "206 Partial Content" } else { "200 OK" };
             let rest = &body[from..];
             write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n", rest.len()).unwrap();
@@ -1726,6 +1744,11 @@ mod tests {
         get(None, &sha).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), body);
         assert!(!part.exists());
+
+        // Closed while checking the finished file: nothing is downloaded again.
+        std::fs::rename(&dest, &part).unwrap();
+        get(None, &sha).unwrap();
+        assert!(dest.exists() && !part.exists());
 
         // A damaged file is never installed or resumed.
         std::fs::remove_file(&dest).unwrap();
