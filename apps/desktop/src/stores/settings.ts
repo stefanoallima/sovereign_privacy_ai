@@ -47,13 +47,38 @@ const DEFAULT_OLLAMA_MODELS: LLMModel[] = [
     isEnabled: true,
     isDefault: false,
   },
-  // Qwen3.5 4B disabled — 'qwen35' architecture not yet supported by llama-cpp-2 v0.1.x
   {
     id: "local-qwen3-8b",
     provider: "ollama",
     apiModelId: "qwen3-8b",
     name: "Qwen3 8B (Full)",
     contextWindow: 4096,
+    speedTier: "slow",
+    intelligenceTier: "very-high",
+    inputCostPer1M: 0,
+    outputCostPer1M: 0,
+    isEnabled: true,
+    isDefault: false,
+  },
+  {
+    id: "local-lfm2.5-8b",
+    provider: "ollama",
+    apiModelId: "lfm2.5-8b",
+    name: "LFM2.5 8B (Fast)",
+    contextWindow: 16384,
+    speedTier: "very-fast",
+    intelligenceTier: "high",
+    inputCostPer1M: 0,
+    outputCostPer1M: 0,
+    isEnabled: true,
+    isDefault: false,
+  },
+  {
+    id: "local-qwen4-35b",
+    provider: "ollama",
+    apiModelId: "qwen4-35b",
+    name: "Qwen4 35B (Workstation)",
+    contextWindow: 32768,
     speedTier: "slow",
     intelligenceTier: "very-high",
     inputCostPer1M: 0,
@@ -775,7 +800,7 @@ export const useSettingsStore = create<SettingsStore>()(
     }),
     {
       name: "assistant-settings",
-      version: 20, // v20: current Nebius models, paired settings kept in sync; v19: add brand + legalDisclaimerAcknowledged (dual-marketing build flavor); v18 = normattiva endpoint repoint (B5)
+      version: 21, // v21: new local models; v20: current Nebius models, paired settings kept in sync; v19: add brand + legalDisclaimerAcknowledged (dual-marketing build flavor); v18 = normattiva endpoint repoint (B5)
       migrate: (persisted: unknown, _version: number) => {
         // On version change, preserve user settings and the models the user added, but
         // reset the built-in model lists to the new defaults.

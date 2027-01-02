@@ -90,6 +90,85 @@ pub enum FilingStatus {
     Unknown,
 }
 
+/// What the local model must answer. It copies the income and [`income_bracket`] picks the
+/// bracket, because small models pick the wrong one. Other values are the names the enums above accept. The
+/// lists are closed too, so no personal detail can slip into them and reach the cloud.
+const TAX_ATTRIBUTES_SCHEMA: &str = r#"{
+  "type": "object",
+  "properties": {
+    "yearly_income_euros": {"type": ["integer", "null"]},
+    "employment_type": {"enum": ["Employee", "Freelancer", "Entrepreneur", "Director", "Retired", "Student", "Unemployed", "Mixed", null]},
+    "has_multiple_employers": {"type": ["boolean", "null"]},
+    "receives_benefits": {"type": ["boolean", "null"]},
+    "housing_situation": {"enum": ["Owner", "Renter", "LivingWithParents", "SocialHousing", null]},
+    "has_mortgage": {"type": ["boolean", "null"]},
+    "has_savings_above_threshold": {"type": ["boolean", "null"]},
+    "has_investments": {"type": ["boolean", "null"]},
+    "filing_status": {"enum": ["Single", "Married", "RegisteredPartner", "Cohabiting", "Divorced", "Widowed", null]},
+    "has_dependents": {"type": ["boolean", "null"]},
+    "has_fiscal_partner": {"type": ["boolean", "null"]},
+    "has_30_percent_ruling": {"type": ["boolean", "null"]},
+    "is_entrepreneur": {"type": ["boolean", "null"]},
+    "has_foreign_income": {"type": ["boolean", "null"]},
+    "has_crypto_assets": {"type": ["boolean", "null"]},
+    "relevant_boxes": {"type": "array", "maxItems": 3, "items": {"enum": ["Box 1", "Box 2", "Box 3"]}},
+    "deduction_categories": {"type": "array", "maxItems": 5, "items": {"enum": ["mortgage_interest", "healthcare", "study_costs", "donations", "alimony"]}}
+  },
+  "required": ["yearly_income_euros", "employment_type", "has_multiple_employers", "receives_benefits", "housing_situation", "has_mortgage", "has_savings_above_threshold", "has_investments", "filing_status", "has_dependents", "has_fiscal_partner", "has_30_percent_ruling", "is_entrepreneur", "has_foreign_income", "has_crypto_assets", "relevant_boxes", "deduction_categories"],
+  "additionalProperties": false
+}"#;
+
+/// Bracket for a yearly income, if the text really mentions that amount. Less than 10,000
+/// is most likely a monthly amount, so it does not count.
+fn income_bracket(amount: u64, text: &str) -> Option<IncomeBracket> {
+    if amount < 10_000 || !mentions_amount(text, amount) {
+        return None;
+    }
+    Some(match amount {
+        ..20_000 => IncomeBracket::Below20k,
+        ..40_000 => IncomeBracket::Range20kTo40k,
+        ..70_000 => IncomeBracket::Range40kTo70k,
+        ..100_000 => IncomeBracket::Range70kTo100k,
+        _ => IncomeBracket::Above100k,
+    })
+}
+
+/// Finds 52000 written as "52000", "52.000", "52,000.00", "52k" or "52mila".
+fn mentions_amount(text: &str, amount: u64) -> bool {
+    let amount = amount.to_string();
+    let text = text.to_lowercase();
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        rest = &rest[start..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | ',' | '\''))
+            .unwrap_or(rest.len());
+        let digits: String = rest[..end].chars().filter(char::is_ascii_digit).collect();
+        rest = &rest[end..];
+        let unit = rest.trim_start();
+        let thousands = unit.starts_with("mila")
+            || unit.strip_prefix('k').is_some_and(|u| !u.starts_with(char::is_alphabetic));
+        let cents = digits.strip_prefix(&amount).is_some_and(|c| c.is_empty() || c == "00");
+        if cents || (thousands && format!("{digits}000") == amount) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads the model's answer to [`TAX_ATTRIBUTES_SCHEMA`].
+fn read_attributes(answer: &str, text: &str) -> Result<TaxAttributes, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Answer {
+        yearly_income_euros: Option<u64>,
+        #[serde(flatten)]
+        attributes: TaxAttributes,
+    }
+    let Answer { yearly_income_euros, mut attributes } = serde_json::from_str(answer)?;
+    attributes.income_bracket = yearly_income_euros.and_then(|a| income_bracket(a, text));
+    Ok(attributes)
+}
+
 /// Attribute extractor using local Ollama
 pub struct AttributeExtractor {
     confidence_threshold: f32,
@@ -119,10 +198,10 @@ impl AttributeExtractor {
         let prompt = self.build_extraction_prompt(text);
 
         // Use local inference to extract attributes
-        let response = inference.generate_json(&prompt).await.map_err(|e| -> Box<dyn Error + Send + Sync> { Box::new(e) })?;
+        let response = inference.generate_json_schema(&prompt, TAX_ATTRIBUTES_SCHEMA, 512).await.map_err(|e| -> Box<dyn Error + Send + Sync> { Box::new(e) })?;
 
         // Parse the JSON response into TaxAttributes
-        let attributes: TaxAttributes = serde_json::from_str(&response)
+        let attributes: TaxAttributes = read_attributes(&response, text)
             .unwrap_or_else(|e| {
                 info!("Failed to parse attributes JSON: {}, using defaults", e);
                 TaxAttributes::default()
@@ -135,32 +214,32 @@ impl AttributeExtractor {
     /// Build prompt for attribute extraction (local LLM)
     fn build_extraction_prompt(&self, text: &str) -> String {
         format!(r#"Analyze the following text about a Dutch taxpayer and extract ONLY categorical attributes.
-DO NOT extract any names, addresses, specific amounts, or identifying information.
+DO NOT extract any names, addresses or identifying information.
 
 Text to analyze:
 ---
 {}
 ---
 
-Output a JSON object with these fields (use null if unknown):
+Output a JSON object with these fields (use null for everything the text does not say):
 {{
-  "income_bracket": "below_20k" | "20k_to_40k" | "40k_to_70k" | "70k_to_100k" | "above_100k" | null,
-  "employment_type": "employee" | "freelancer" | "entrepreneur" | "director" | "retired" | "student" | "unemployed" | "mixed" | null,
+  "yearly_income_euros": the income per year as a number | null,
+  "employment_type": "Employee" | "Freelancer" | "Entrepreneur" | "Director" | "Retired" | "Student" | "Unemployed" | "Mixed" | null,
   "has_multiple_employers": true | false | null,
   "receives_benefits": true | false | null,
-  "housing_situation": "owner" | "renter" | "living_with_parents" | "social_housing" | null,
+  "housing_situation": "Owner" | "Renter" | "LivingWithParents" | "SocialHousing" | null,
   "has_mortgage": true | false | null,
   "has_savings_above_threshold": true | false | null,
   "has_investments": true | false | null,
-  "filing_status": "single" | "married" | "registered_partner" | "cohabiting" | "divorced" | "widowed" | null,
+  "filing_status": "Single" | "Married" | "RegisteredPartner" | "Cohabiting" | "Divorced" | "Widowed" | null,
   "has_dependents": true | false | null,
   "has_fiscal_partner": true | false | null,
   "has_30_percent_ruling": true | false | null,
   "is_entrepreneur": true | false | null,
   "has_foreign_income": true | false | null,
   "has_crypto_assets": true | false | null,
-  "relevant_boxes": ["Box 1", "Box 3"],
-  "deduction_categories": ["mortgage_interest", "healthcare", "study_costs"]
+  "relevant_boxes": any of "Box 1", "Box 2", "Box 3",
+  "deduction_categories": any of "mortgage_interest", "healthcare", "study_costs", "donations", "alimony"
 }}
 
 Output ONLY valid JSON, no explanation:"#, text)
@@ -297,6 +376,65 @@ impl Default for AttributeConfidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The app drops every attribute if it cannot read one of them.
+    #[test]
+    fn every_answer_the_schema_allows_can_be_read() {
+        let schema: serde_json::Value = serde_json::from_str(TAX_ATTRIBUTES_SCHEMA).unwrap();
+        llama_cpp_2::json_schema_to_grammar(TAX_ATTRIBUTES_SCHEMA).unwrap();
+        let properties = schema["properties"].as_object().unwrap();
+        let empty = |p: &serde_json::Value| match p["type"] == "array" {
+            true => serde_json::json!([]),
+            false => serde_json::Value::Null,
+        };
+        let base: serde_json::Map<_, _> =
+            properties.iter().map(|(k, p)| (k.clone(), empty(p))).collect();
+
+        for (key, property) in properties {
+            let values = match (&property["enum"], &property["items"]["enum"]) {
+                (serde_json::Value::Array(v), _) => v.clone(),
+                (_, serde_json::Value::Array(v)) => vec![serde_json::json!(v)],
+                _ => vec![serde_json::json!(true), serde_json::Value::Null],
+            };
+            if key == "yearly_income_euros" {
+                continue;
+            }
+            for value in values {
+                let mut answer = base.clone();
+                answer.insert(key.clone(), value.clone());
+                let read: TaxAttributes = serde_json::from_value(answer.into())
+                    .unwrap_or_else(|e| panic!("{key} = {value}: {e}"));
+                assert_eq!(serde_json::to_value(read).unwrap()[key], value, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn income_bracket_needs_the_amount_in_the_text() {
+        use IncomeBracket::*;
+        for (amount, text, want) in [
+            (52000, "I earn about 52000 euros", Some(Range40kTo70k)),
+            (52000, "guadagno 52.000 euro", Some(Range40kTo70k)),
+            (52000, "I earn 52,000.00.", Some(Range40kTo70k)),
+            (31000, "about 31k a year", Some(Range20kTo40k)),
+            (31000, "circa 31mila euro", Some(Range20kTo40k)),
+            (120000, "120 k", Some(Above100k)),
+            (52000, "my house cost 520000", None),
+            (31000, "31 km away", None),
+            (3000, "3000 a month", None),
+            (40000, "I have a job", None),
+        ] {
+            assert_eq!(
+                income_bracket(amount, text).map(|b| format!("{b:?}")),
+                want.map(|b| format!("{b:?}")),
+                "{amount} in {text}"
+            );
+        }
+        let answer = r#"{"yearly_income_euros": 52000, "filing_status": "Married", "relevant_boxes": [], "deduction_categories": []}"#;
+        let read = read_attributes(answer, "I earn 52k").unwrap();
+        assert!(matches!(read.income_bracket, Some(Range40kTo70k)));
+        assert!(read.filing_status.is_some());
+    }
 
     #[test]
     fn test_extract_question_only() {

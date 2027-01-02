@@ -332,6 +332,7 @@ For maximum privacy, switch to **Local Mode** in Settings. This routes all AI re
 | **Qwen3 1.7B** (default) | ~1.5 GB | 4 GB+ | Fast local chat, privacy pipeline |
 | Qwen3 4B | ~3 GB | 6 GB+ | Better quality, still fast |
 | Qwen3 8B | ~5 GB | 8 GB+ | High quality local inference |
+| Qwen4 35B | ~37 GB | 64 GB | Strongest answers, for workstations |
 | Qwen3 0.6B | ~600 MB | 2 GB+ | Ultra-light, older hardware |
 
 > [!IMPORTANT]

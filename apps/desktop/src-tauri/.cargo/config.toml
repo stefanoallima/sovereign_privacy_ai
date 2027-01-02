@@ -7,6 +7,10 @@
 # __chkstk. The cleanest fix is to make the whole link use static CRT:
 #   - Rust code → /MT via +crt-static
 #   - cc crate (esaxx-rs) → auto-detects crt-static, uses /MT
-#   - cmake crate (llama-cpp-sys-2) → sets CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
-#     when crt-static is detected, so llama.cpp C++ is also compiled /MT
+#   - llama.cpp's cmake build ignores crt-static and needs both settings
+#     under [env]. After changing them: cargo clean -p llama-cpp-sys-2
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+LLAMA_STATIC_CRT = "1"
+CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"

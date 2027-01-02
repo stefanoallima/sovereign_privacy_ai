@@ -80,7 +80,8 @@ flate2 = "1"
 tar = "0.4"
 
 # Local LLM inference (embedded llama.cpp)
-llama-cpp-2 = { version = "0.1", features = ["sampler"] }  # GPU via `--features cuda` (see [features])
+# Pinned commit: the first with Qwen4 support. Go back to crates.io from 0.1.163.
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "6edb00fcd64aae49e81687e9f1b3e8634a403e38", features = ["sampler"] }
 async-trait = "0.1"
 sha2 = "0.10"
 
@@ -92,6 +93,7 @@ chacha20poly1305 = "0.10"
 zeroize = "1.7"
 rand = "0.8"
 hex = "0.4"
+fs4 = "0.13"  # free disk space, checked before large model downloads
 
 # OS-keychain custody for the encryption key
 # (Win Credential Manager / macOS Keychain / Linux Secret Service)
@@ -120,8 +122,8 @@ env_logger = "0.11"
 winapi = { version = "0.3", features = ["wincred", "winerror"] }
 
 [patch.crates-io]
-# esaxx-rs hardcodes .static_crt(true) in its build script, causing LNK2005/LNK1169
-# when mixed with llama-cpp-sys-2 (/MD dynamic CRT). This patch changes it to /MD.
+# The original build script hardcodes the C runtime; this copy follows crt-static
+# like everything else (see .cargo/config.toml).
 esaxx-rs = { path = "patches/esaxx-rs" }
 
 [profile.release]

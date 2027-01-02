@@ -54,6 +54,8 @@ jobs:
       - name: Install LLVM (libclang for bindgen)
         run: |
           choco install llvm -y
+          # The llama.cpp bindings come from git and contain very long paths
+          git config --global core.longpaths true
           echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 

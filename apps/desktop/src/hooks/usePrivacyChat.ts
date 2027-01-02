@@ -15,6 +15,7 @@ import { getMem0Client } from "@/services/mem0";
 import { previewPrivacyProcessing } from "@/services/privacy-chat-service";
 import { getTaxGroundingContext } from "@/services/tax-grounding-service";
 import { withoutCurrentMessage, withoutLocalTurns } from "@/services/chat-history";
+import { localTemplate } from "@/services/local-template";
 import type { GlinerEntity } from "@/services/cloud-redaction";
 import {
   buildCloudPayload,
@@ -519,6 +520,8 @@ export function usePrivacyChat() {
     "qwen3-4b": 8192,
     "qwen3.5-4b": 16384,
     "qwen3-8b": 16384,
+    "lfm2.5-8b": 16384,
+    "qwen4-35b": 32768,
     "gemma4-e2b": 32768,
     "gemma4-e4b": 32768,
   };
@@ -528,12 +531,11 @@ export function usePrivacyChat() {
     "qwen3-4b": 2048,
     "qwen3.5-4b": 4096,
     "qwen3-8b": 4096,
+    "lfm2.5-8b": 4096,
+    "qwen4-35b": 4096,
     "gemma4-e2b": 4096,
     "gemma4-e4b": 4096,
   };
-
-  /** Whether a model uses Gemma-style chat template vs ChatML */
-  const isGemmaModel = (modelId: string) => modelId.startsWith("gemma");
 
   /** Build a short system prompt from the persona */
   function buildSystemPrompt(persona: any): string {
@@ -587,22 +589,13 @@ export function usePrivacyChat() {
       budget -= estimateTokens(docBlock) + CHATML_OVERHEAD;
     }
 
-    // Chat template helpers — Gemma uses <start_of_turn>/<end_of_turn>,
-    // Qwen/default uses ChatML <|im_start|>/<|im_end|>
-    const gemma = isGemmaModel(params.modelId);
-    const wrapMsg = (role: string, content: string) =>
-      gemma
-        ? `<start_of_turn>${role}\n${content}<end_of_turn>\n`
-        : `<|im_start|>${role}\n${content}<|im_end|>\n`;
-    const thinkDirective = gemma ? "" : " /no_think";
+    const template = localTemplate(params.modelId);
 
     // Priority 3.5: Rolling summary placed after static system prompt + docs
     // so summary refreshes never bust the token-0 KV prefix cache.
     let summaryBlock = "";
     if (params.summary && budget > 80) {
-      summaryBlock = gemma
-        ? `<start_of_turn>user\n[Conversation summary so far]: ${params.summary}<end_of_turn>\n<start_of_turn>model\nUnderstood.<end_of_turn>\n`
-        : `<|im_start|>system\nConversation summary so far: ${params.summary}<|im_end|>\n`;
+      summaryBlock = template.note(`Conversation summary so far: ${params.summary}`);
       budget -= estimateTokens(summaryBlock);
     }
 
@@ -616,26 +609,25 @@ export function usePrivacyChat() {
         const availChars = Math.floor((budget - CHATML_OVERHEAD) * 3.5);
         if (availChars > 50) {
           historyBlocks.unshift(
-            wrapMsg(msg.role, msg.content.slice(0, availChars) + "…")
+            template.message(msg.role, msg.content.slice(0, availChars) + "…")
           );
         }
         break;
       }
-      historyBlocks.unshift(wrapMsg(msg.role, msg.content));
+      historyBlocks.unshift(template.message(msg.role, msg.content));
       budget -= msgTokens;
     }
 
     // Assemble prompt: static system prompt + reference docs + summary + recent history + user turn
-    let prompt = wrapMsg(gemma ? "user" : "system", sysContent);
+    let prompt = template.start + template.message("system", sysContent);
     if (docBlock) {
-      prompt += wrapMsg("user", `[Reference document]\n${docBlock}`);
+      prompt += template.message("user", `[Reference document]\n${docBlock}`);
     }
     if (summaryBlock) {
       prompt += summaryBlock;
     }
     prompt += historyBlocks.join("");
-    prompt += wrapMsg("user", `${params.userMessage}${thinkDirective}`);
-    prompt += gemma ? `<start_of_turn>model\n` : `<|im_start|>assistant\n`;
+    prompt += template.ask(params.userMessage);
 
     return prompt;
   }
@@ -660,12 +652,14 @@ export function usePrivacyChat() {
       .map((m) => `${m.role}: ${m.content.slice(0, 200)}`)
       .join("\n");
 
-    const gemma = isGemmaModel(modelId);
-    const summaryPrompt = gemma
-      ? `<start_of_turn>user\nSummarize this conversation in 2-3 sentences. Focus on key topics discussed, decisions made, and the user's situation. Be factual and concise.\n\n${transcript}<end_of_turn>\n<start_of_turn>model\n`
-      : `<|im_start|>system\nSummarize this conversation in 2-3 sentences. Focus on key topics discussed, decisions made, and the user's situation. Be factual and concise. /no_think<|im_end|>\n` +
-        `<|im_start|>user\n${transcript}<|im_end|>\n` +
-        `<|im_start|>assistant\n`;
+    const template = localTemplate(modelId);
+    const summaryPrompt =
+      template.start +
+      template.message(
+        "system",
+        "Summarize this conversation in 2-3 sentences. Focus on key topics discussed, decisions made, and the user's situation. Be factual and concise."
+      ) +
+      template.ask(transcript);
 
     try {
       const summary = await invoke<string>("ollama_generate", {

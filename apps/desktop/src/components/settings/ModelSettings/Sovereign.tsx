@@ -214,8 +214,8 @@ export function ModelSettings() {
     }
   };
 
-  // Estimate VRAM usage for a model (65% of file size, same heuristic as Rust backend)
-  const estimateVramMb = (sizeBytes: number) => Math.round((sizeBytes * 0.65) / (1024 * 1024));
+  // Rough, for the badge only: the backend measures the model when it loads.
+  const estimateVramMb = (sizeBytes: number) => Math.round(sizeBytes / (1024 * 1024));
   const gpuAvailableVramMb = gpuInfo ? gpuInfo.vram_mb - 512 : 0; // Reserve 512MB for OS
 
   const handleFetchMetadata = async () => {
@@ -433,7 +433,9 @@ export function ModelSettings() {
               <span className="text-xs font-medium">
                 {gpuInfo.available
                   ? `GPU: ${gpuInfo.name} (${gpuInfo.vram_mb >= 1024 ? (gpuInfo.vram_mb / 1024).toFixed(0) + 'GB' : gpuInfo.vram_mb + 'MB'} VRAM) · ${gpuInfo.backend.toUpperCase()}`
-                  : 'CPU Only · No compatible GPU detected'
+                  : gpuInfo.name !== 'None'
+                    ? `CPU only · This version does not use your ${gpuInfo.name}`
+                    : 'CPU only · No compatible GPU detected'
                 }
               </span>
               {lastSpeed > 0 && (
