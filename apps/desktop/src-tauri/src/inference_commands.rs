@@ -418,22 +418,23 @@ pub async fn extract_pii_dynamic(
     find_personal_details(truncated, inference.as_ref()).await
 }
 
+/// No length limits in these schemas: as a grammar they take gigabytes of memory.
 /// Answer format of [`extract_pii_from_document`]; the keys match [`PIIExtraction`].
 const PII_SCHEMA: &str = r#"{
   "type": "object",
   "properties": {
-    "name": {"type": ["string", "null"], "maxLength": 80},
-    "surname": {"type": ["string", "null"], "maxLength": 80},
-    "bsn": {"type": ["string", "null"], "maxLength": 20},
-    "ssn": {"type": ["string", "null"], "maxLength": 20},
-    "phone": {"type": ["string", "null"], "maxLength": 30},
-    "address": {"type": ["string", "null"], "maxLength": 150},
-    "email": {"type": ["string", "null"], "maxLength": 100},
-    "date_of_birth": {"type": ["string", "null"], "maxLength": 30},
-    "nationality": {"type": ["string", "null"], "maxLength": 40},
-    "employer": {"type": ["string", "null"], "maxLength": 100},
-    "income": {"type": ["string", "null"], "maxLength": 40},
-    "iban": {"type": ["string", "null"], "maxLength": 40}
+    "name": {"type": ["string", "null"]},
+    "surname": {"type": ["string", "null"]},
+    "bsn": {"type": ["string", "null"]},
+    "ssn": {"type": ["string", "null"]},
+    "phone": {"type": ["string", "null"]},
+    "address": {"type": ["string", "null"]},
+    "email": {"type": ["string", "null"]},
+    "date_of_birth": {"type": ["string", "null"]},
+    "nationality": {"type": ["string", "null"]},
+    "employer": {"type": ["string", "null"]},
+    "income": {"type": ["string", "null"]},
+    "iban": {"type": ["string", "null"]}
   },
   "required": ["name", "surname", "bsn", "ssn", "phone", "address", "email", "date_of_birth", "nationality", "employer", "income", "iban"],
   "additionalProperties": false
@@ -448,8 +449,8 @@ const PERSONAL_DETAILS_SCHEMA: &str = r#"{
       "items": {
         "type": "object",
         "properties": {
-          "field": {"type": "string", "minLength": 1, "maxLength": 40},
-          "value": {"type": "string", "minLength": 1, "maxLength": 150}
+          "field": {"type": "string"},
+          "value": {"type": "string"}
         },
         "required": ["field", "value"],
         "additionalProperties": false
@@ -477,9 +478,9 @@ async fn find_personal_details(
     inference: &dyn LocalInference,
 ) -> Result<DynamicPIIExtraction, String> {
     let prompt = format!(
-        r#"List the personal details in the document below, such as names, addresses, phone numbers, emails, dates of birth, account numbers and identity numbers. Copy every value exactly as written. List the details of one person together, starting with the name.
+        r#"List the personal details in the document below, such as names, addresses, phone numbers, emails, dates of birth, account numbers and identity numbers. Copy every value exactly as written. Include every person mentioned. List the details of one person together, starting with the name.
 
-Example: {{"details":[{{"field":"Name","value":"Jan de Vries"}},{{"field":"Phone","value":"+31 6 12345678"}}]}}
+Example: {{"details":[{{"field":"Name","value":"Jan de Vries"}},{{"field":"Phone","value":"+31 6 12345678"}},{{"field":"Name","value":"Sofie Bakker"}},{{"field":"Email","value":"sofie@example.org"}}]}}
 
 Document:
 {text}
@@ -583,6 +584,8 @@ mod personal_details_tests {
             .unwrap();
         println!("attributes: {attributes:#?}");
         assert_eq!(attributes.has_mortgage, Some(true));
+        use crate::attribute_extraction::IncomeBracket::Range40kTo70k;
+        assert!(matches!(attributes.income_bracket, Some(Range40kTo70k)));
         assert!(attributes.employment_type.is_some());
     }
 
