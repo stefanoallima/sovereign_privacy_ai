@@ -224,51 +224,18 @@ Output JSON: "#,
         return Err("Local AI model is not loaded. Please download a model in Settings → Privacy & Local first.".to_string());
     }
 
-    match inference.generate_json_short(&prompt, 256).await {
-        Ok(response) => {
-            if response.trim().is_empty() {
-                return Err("Local AI model returned empty response. The model may still be loading — please try again in a moment.".to_string());
-            }
-            info!("PII extraction raw response: {}", &response[..response.len().min(500)]);
-            eprintln!("[PII extract] raw model output: {}", &response[..response.len().min(300)]);
-            // Find just the first JSON object in the response (model may output extra text)
-            let trimmed = response.trim();
-            let json_str = if let Some(start) = trimmed.find('{') {
-                if let Some(end) = trimmed[start..].find('}') {
-                    &trimmed[start..=start + end]
-                } else {
-                    trimmed
-                }
-            } else {
-                trimmed
-            };
-            let extraction: PIIExtraction = match serde_json::from_str(json_str) {
-                Ok(e) => e,
-                Err(e1) => {
-                    // Try to find a JSON object in the response (model may have added extra text)
-                    let trimmed = response.trim();
-                    let json_str = if let Some(start) = trimmed.find('{') {
-                        if let Some(end) = trimmed.rfind('}') {
-                            &trimmed[start..=end]
-                        } else {
-                            trimmed
-                        }
-                    } else {
-                        trimmed
-                    };
-                    serde_json::from_str(json_str).map_err(|e2| {
-                        error!("Failed to parse PII extraction JSON: {} / {}. Response was: {}", e1, e2, &response[..response.len().min(300)]);
-                        format!("PII extraction failed: the AI model returned invalid output. Please try again or use a larger model.")
-                    })?
-                }
-            };
-            Ok(extraction)
-        }
-        Err(e) => {
+    let response = inference
+        .generate_json_schema(&prompt, PII_SCHEMA, 512)
+        .await
+        .map_err(|e| {
             error!("PII extraction failed: {}", e);
-            Err(format!("PII extraction failed: {}", e))
-        }
-    }
+            format!("PII extraction failed: {}", e)
+        })?;
+    // The response holds personal data, so it stays out of the log.
+    serde_json::from_str(&response).map_err(|e| {
+        error!("Failed to parse PII extraction JSON: {}", e);
+        "PII extraction failed: the AI model returned invalid output. Please try again or use a larger model.".to_string()
+    })
 }
 
 /// Generate text using local inference
@@ -445,73 +412,195 @@ pub async fn extract_pii_dynamic(
         &text
     };
 
-    let prompt = format!(
-        r#"You are analyzing a document for privacy protection. Identify which fields/columns contain personally identifiable information (PII).
-
-Return a JSON object with:
-- "columns": array of field/column names that contain PII
-- "records": array of one object where each key is a field name and value is null (only identify WHICH fields have PII, not actual values)
-
-Example: {{"columns":["Name","Email","BSN"],"records":[{{"Name":null,"Email":null,"BSN":null}}]}}
-
-Do NOT include any actual PII values. Return ONLY the JSON.
-
-Document text:
-{}
-
-JSON: "#,
-        truncated
-    );
-
     if !inference.is_available().await {
         return Err("Local AI model is not loaded. Please download a model in Settings.".to_string());
     }
+    find_personal_details(truncated, inference.as_ref()).await
+}
 
-    match inference.generate_json_short(&prompt, 64).await {
-        Ok(response) => {
-            if response.trim().is_empty() {
-                return Err("Local AI model returned empty response.".to_string());
-            }
-            info!("Dynamic PII extraction raw response: {}", &response[..response.len().min(500)]);
-            eprintln!("[PII dynamic] raw model output: {}", &response[..response.len().min(300)]);
-            // Find just the first JSON object
-            let trimmed = response.trim();
-            let json_str = if let Some(start) = trimmed.find('{') {
-                if let Some(end) = trimmed[start..].find('}') {
-                    &trimmed[start..=start + end]
-                } else {
-                    trimmed
-                }
-            } else {
-                trimmed
-            };
-            // Try direct parse first
-            let extraction: DynamicPIIExtraction = match serde_json::from_str(json_str) {
-                Ok(e) => e,
-                Err(e1) => {
-                    // Fallback: extract JSON object from response text
-                    let trimmed = response.trim();
-                    let json_str = if let Some(start) = trimmed.find('{') {
-                        if let Some(end) = trimmed.rfind('}') {
-                            &trimmed[start..=end]
-                        } else {
-                            trimmed
-                        }
-                    } else {
-                        trimmed
-                    };
-                    serde_json::from_str(json_str).map_err(|e2| {
-                        error!("Failed to parse dynamic PII JSON: {} / {}. Response: {}", e1, e2, &response[..response.len().min(300)]);
-                        "Dynamic PII extraction failed: the AI model returned invalid output. Please try again.".to_string()
-                    })?
-                }
-            };
-            Ok(extraction)
-        }
-        Err(e) => {
+/// Answer format of [`extract_pii_from_document`]; the keys match [`PIIExtraction`].
+const PII_SCHEMA: &str = r#"{
+  "type": "object",
+  "properties": {
+    "name": {"type": ["string", "null"], "maxLength": 80},
+    "surname": {"type": ["string", "null"], "maxLength": 80},
+    "bsn": {"type": ["string", "null"], "maxLength": 20},
+    "ssn": {"type": ["string", "null"], "maxLength": 20},
+    "phone": {"type": ["string", "null"], "maxLength": 30},
+    "address": {"type": ["string", "null"], "maxLength": 150},
+    "email": {"type": ["string", "null"], "maxLength": 100},
+    "date_of_birth": {"type": ["string", "null"], "maxLength": 30},
+    "nationality": {"type": ["string", "null"], "maxLength": 40},
+    "employer": {"type": ["string", "null"], "maxLength": 100},
+    "income": {"type": ["string", "null"], "maxLength": 40},
+    "iban": {"type": ["string", "null"], "maxLength": 40}
+  },
+  "required": ["name", "surname", "bsn", "ssn", "phone", "address", "email", "date_of_birth", "nationality", "employer", "income", "iban"],
+  "additionalProperties": false
+}"#;
+
+const PERSONAL_DETAILS_SCHEMA: &str = r#"{
+  "type": "object",
+  "properties": {
+    "details": {
+      "type": "array",
+      "maxItems": 30,
+      "items": {
+        "type": "object",
+        "properties": {
+          "field": {"type": "string", "minLength": 1, "maxLength": 40},
+          "value": {"type": "string", "minLength": 1, "maxLength": 150}
+        },
+        "required": ["field", "value"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["details"],
+  "additionalProperties": false
+}"#;
+
+#[derive(serde::Deserialize)]
+struct PersonalDetails {
+    details: Vec<PersonalDetail>,
+}
+
+#[derive(serde::Deserialize)]
+struct PersonalDetail {
+    field: String,
+    value: String,
+}
+
+/// Finds personal details in free text with the local model.
+async fn find_personal_details(
+    text: &str,
+    inference: &dyn LocalInference,
+) -> Result<DynamicPIIExtraction, String> {
+    let prompt = format!(
+        r#"List the personal details in the document below, such as names, addresses, phone numbers, emails, dates of birth, account numbers and identity numbers. Copy every value exactly as written. List the details of one person together, starting with the name.
+
+Example: {{"details":[{{"field":"Name","value":"Jan de Vries"}},{{"field":"Phone","value":"+31 6 12345678"}}]}}
+
+Document:
+{text}
+
+JSON: "#
+    );
+    let response = inference
+        .generate_json_schema(&prompt, PERSONAL_DETAILS_SCHEMA, 1024)
+        .await
+        .map_err(|e| {
             error!("Dynamic PII extraction failed: {}", e);
-            Err(format!("Dynamic PII extraction failed: {}", e))
+            format!("Dynamic PII extraction failed: {}", e)
+        })?;
+    let found: PersonalDetails = serde_json::from_str(&response).map_err(|e| {
+        error!("Failed to parse dynamic PII JSON: {}", e);
+        "Dynamic PII extraction failed: the AI model returned invalid output. Please try again.".to_string()
+    })?;
+    let result = details_to_table(found.details, text);
+    if result.records.is_empty() {
+        return Err("No personal details found.".to_string());
+    }
+    Ok(result)
+}
+
+/// One row per person: a field that comes up again starts the next person. Values that are
+/// not in the document are dropped, because small models make some up.
+fn details_to_table(details: Vec<PersonalDetail>, text: &str) -> DynamicPIIExtraction {
+    let mut columns: Vec<String> = Vec::new();
+    let mut records: Vec<std::collections::HashMap<String, String>> = Vec::new();
+    for PersonalDetail { field, value } in details {
+        let (field, value) = (field.trim(), value.trim());
+        if field.is_empty() || value.is_empty() || !text.contains(value) {
+            continue;
         }
+        if records.iter().any(|r| r.get(field).is_some_and(|v| v == value)) {
+            continue;
+        }
+        if !columns.iter().any(|c| c == field) {
+            columns.push(field.to_string());
+        }
+        match records.last_mut() {
+            Some(person) if !person.contains_key(field) => {
+                person.insert(field.to_string(), value.to_string());
+            }
+            _ => records.push([(field.to_string(), value.to_string())].into()),
+        }
+    }
+    DynamicPIIExtraction { records, columns }
+}
+
+#[cfg(test)]
+mod personal_details_tests {
+    use super::*;
+
+    fn detail(field: &str, value: &str) -> PersonalDetail {
+        PersonalDetail { field: field.into(), value: value.into() }
+    }
+
+    #[test]
+    fn groups_people_and_drops_made_up_values() {
+        let text = "Marco Bianchi, marco@example.com. Anna Verdi, anna@example.com.";
+        let t = details_to_table(
+            vec![
+                detail("Name", "Marco Bianchi"),
+                detail("Email", "marco@example.com"),
+                detail("Phone", "+39 06 1234567"),
+                detail("Name", "Anna Verdi"),
+                detail("Email", "anna@example.com"),
+                detail("Name", "Marco Bianchi"),
+            ],
+            text,
+        );
+        assert_eq!(t.columns, ["Name", "Email"]);
+        assert_eq!(t.records.len(), 2);
+        assert_eq!(t.records[1]["Email"], "anna@example.com");
+    }
+
+    /// Needs a downloaded model: LLAMA_TEST_MODEL=<id> cargo test real_model_reads -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn real_model_reads_personal_data() {
+        let id = std::env::var("LLAMA_TEST_MODEL").unwrap_or_else(|_| "qwen3-1.7b".into());
+        let backend = LlamaCppBackend::new().unwrap();
+        backend.set_active_model(&id).await.unwrap();
+
+        let text = "Il sottoscritto Marco Bianchi, nato il 12/03/1984, residente in Via Roma 15, 20121 Milano, email marco.bianchi@example.com, telefono +39 347 1234567, dichiara di aver consegnato le chiavi a Anna Verdi, email anna.verdi@example.com.";
+        let table = find_personal_details(text, &backend).await;
+        println!("details: {table:#?}");
+        let table = table.unwrap();
+        let values: Vec<&String> = table.records.iter().flat_map(|r| r.values()).collect();
+        for expected in ["Marco Bianchi", "marco.bianchi@example.com", "Anna Verdi"] {
+            assert!(values.iter().any(|v| v.contains(expected)), "{expected} is missing");
+        }
+
+        let attributes = crate::attribute_extraction::AttributeExtractor::new()
+            .extract_attributes(
+                "I work as a freelancer and earn about 52000 euros a year. I am married and own a house with a mortgage. Can I deduct the interest?",
+                &backend,
+            )
+            .await
+            .unwrap();
+        println!("attributes: {attributes:#?}");
+        assert_eq!(attributes.has_mortgage, Some(true));
+        assert!(attributes.employment_type.is_some());
+    }
+
+    #[test]
+    fn schemas_become_grammars_that_fit_the_types() {
+        for schema in [PII_SCHEMA, PERSONAL_DETAILS_SCHEMA] {
+            llama_cpp_2::json_schema_to_grammar(schema).unwrap();
+        }
+        let schema: serde_json::Value = serde_json::from_str(PII_SCHEMA).unwrap();
+        let answer: serde_json::Map<_, _> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| (k.clone(), serde_json::json!("x")))
+            .collect();
+        let read: PIIExtraction = serde_json::from_value(answer.clone().into()).unwrap();
+        let read = serde_json::to_value(read).unwrap();
+        assert!(answer.keys().all(|k| read[k] == "x"));
     }
 }
 

@@ -90,6 +90,33 @@ pub enum FilingStatus {
     Unknown,
 }
 
+/// What the local model must answer. Values are the names the enums above accept. The
+/// lists are closed too, so no personal detail can slip into them and reach the cloud.
+const TAX_ATTRIBUTES_SCHEMA: &str = r#"{
+  "type": "object",
+  "properties": {
+    "income_bracket": {"enum": ["Below20k", "Range20kTo40k", "Range40kTo70k", "Range70kTo100k", "Above100k", null]},
+    "employment_type": {"enum": ["Employee", "Freelancer", "Entrepreneur", "Director", "Retired", "Student", "Unemployed", "Mixed", null]},
+    "has_multiple_employers": {"type": ["boolean", "null"]},
+    "receives_benefits": {"type": ["boolean", "null"]},
+    "housing_situation": {"enum": ["Owner", "Renter", "LivingWithParents", "SocialHousing", null]},
+    "has_mortgage": {"type": ["boolean", "null"]},
+    "has_savings_above_threshold": {"type": ["boolean", "null"]},
+    "has_investments": {"type": ["boolean", "null"]},
+    "filing_status": {"enum": ["Single", "Married", "RegisteredPartner", "Cohabiting", "Divorced", "Widowed", null]},
+    "has_dependents": {"type": ["boolean", "null"]},
+    "has_fiscal_partner": {"type": ["boolean", "null"]},
+    "has_30_percent_ruling": {"type": ["boolean", "null"]},
+    "is_entrepreneur": {"type": ["boolean", "null"]},
+    "has_foreign_income": {"type": ["boolean", "null"]},
+    "has_crypto_assets": {"type": ["boolean", "null"]},
+    "relevant_boxes": {"type": "array", "maxItems": 3, "items": {"enum": ["Box 1", "Box 2", "Box 3"]}},
+    "deduction_categories": {"type": "array", "maxItems": 5, "items": {"enum": ["mortgage_interest", "healthcare", "study_costs", "donations", "alimony"]}}
+  },
+  "required": ["income_bracket", "employment_type", "has_multiple_employers", "receives_benefits", "housing_situation", "has_mortgage", "has_savings_above_threshold", "has_investments", "filing_status", "has_dependents", "has_fiscal_partner", "has_30_percent_ruling", "is_entrepreneur", "has_foreign_income", "has_crypto_assets", "relevant_boxes", "deduction_categories"],
+  "additionalProperties": false
+}"#;
+
 /// Attribute extractor using local Ollama
 pub struct AttributeExtractor {
     confidence_threshold: f32,
@@ -119,7 +146,7 @@ impl AttributeExtractor {
         let prompt = self.build_extraction_prompt(text);
 
         // Use local inference to extract attributes
-        let response = inference.generate_json(&prompt).await.map_err(|e| -> Box<dyn Error + Send + Sync> { Box::new(e) })?;
+        let response = inference.generate_json_schema(&prompt, TAX_ATTRIBUTES_SCHEMA, 512).await.map_err(|e| -> Box<dyn Error + Send + Sync> { Box::new(e) })?;
 
         // Parse the JSON response into TaxAttributes
         let attributes: TaxAttributes = serde_json::from_str(&response)
@@ -144,23 +171,23 @@ Text to analyze:
 
 Output a JSON object with these fields (use null if unknown):
 {{
-  "income_bracket": "below_20k" | "20k_to_40k" | "40k_to_70k" | "70k_to_100k" | "above_100k" | null,
-  "employment_type": "employee" | "freelancer" | "entrepreneur" | "director" | "retired" | "student" | "unemployed" | "mixed" | null,
+  "income_bracket": "Below20k" | "Range20kTo40k" | "Range40kTo70k" | "Range70kTo100k" | "Above100k" | null,
+  "employment_type": "Employee" | "Freelancer" | "Entrepreneur" | "Director" | "Retired" | "Student" | "Unemployed" | "Mixed" | null,
   "has_multiple_employers": true | false | null,
   "receives_benefits": true | false | null,
-  "housing_situation": "owner" | "renter" | "living_with_parents" | "social_housing" | null,
+  "housing_situation": "Owner" | "Renter" | "LivingWithParents" | "SocialHousing" | null,
   "has_mortgage": true | false | null,
   "has_savings_above_threshold": true | false | null,
   "has_investments": true | false | null,
-  "filing_status": "single" | "married" | "registered_partner" | "cohabiting" | "divorced" | "widowed" | null,
+  "filing_status": "Single" | "Married" | "RegisteredPartner" | "Cohabiting" | "Divorced" | "Widowed" | null,
   "has_dependents": true | false | null,
   "has_fiscal_partner": true | false | null,
   "has_30_percent_ruling": true | false | null,
   "is_entrepreneur": true | false | null,
   "has_foreign_income": true | false | null,
   "has_crypto_assets": true | false | null,
-  "relevant_boxes": ["Box 1", "Box 3"],
-  "deduction_categories": ["mortgage_interest", "healthcare", "study_costs"]
+  "relevant_boxes": any of "Box 1", "Box 2", "Box 3",
+  "deduction_categories": any of "mortgage_interest", "healthcare", "study_costs", "donations", "alimony"
 }}
 
 Output ONLY valid JSON, no explanation:"#, text)
@@ -297,6 +324,35 @@ impl Default for AttributeConfidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The app drops every attribute if it cannot read one of them.
+    #[test]
+    fn every_answer_the_schema_allows_can_be_read() {
+        let schema: serde_json::Value = serde_json::from_str(TAX_ATTRIBUTES_SCHEMA).unwrap();
+        llama_cpp_2::json_schema_to_grammar(TAX_ATTRIBUTES_SCHEMA).unwrap();
+        let properties = schema["properties"].as_object().unwrap();
+        let empty = |p: &serde_json::Value| match p["type"] == "array" {
+            true => serde_json::json!([]),
+            false => serde_json::Value::Null,
+        };
+        let base: serde_json::Map<_, _> =
+            properties.iter().map(|(k, p)| (k.clone(), empty(p))).collect();
+
+        for (key, property) in properties {
+            let values = match (&property["enum"], &property["items"]["enum"]) {
+                (serde_json::Value::Array(v), _) => v.clone(),
+                (_, serde_json::Value::Array(v)) => vec![serde_json::json!(v)],
+                _ => vec![serde_json::json!(true), serde_json::Value::Null],
+            };
+            for value in values {
+                let mut answer = base.clone();
+                answer.insert(key.clone(), value.clone());
+                let read: TaxAttributes = serde_json::from_value(answer.into())
+                    .unwrap_or_else(|e| panic!("{key} = {value}: {e}"));
+                assert_eq!(serde_json::to_value(read).unwrap()[key], value, "{key}");
+            }
+        }
+    }
 
     #[test]
     fn test_extract_question_only() {

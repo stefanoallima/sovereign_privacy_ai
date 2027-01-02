@@ -8,6 +8,8 @@ use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
+use llama_cpp_2::token::data::LlamaTokenData;
+use llama_cpp_2::token::data_array::LlamaTokenDataArray;
 use llama_cpp_2::token::LlamaToken;
 use log::info;
 use serde::{Deserialize, Serialize};
@@ -456,6 +458,48 @@ fn batch_size(ctx_size: u32) -> u32 {
     if ctx_size >= 32768 { 512 } else { 256 }
 }
 
+/// Any JSON object. Based on llama.cpp's `grammars/json.gbnf`.
+const JSON_GRAMMAR: &str = r#"
+root   ::= ws object
+value  ::= object | array | string | number | "true" | "false" | "null"
+object ::= "{" ws ( pair ( ws "," ws pair )* ws )? "}"
+pair   ::= string ws ":" ws value
+array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
+string ::= "\"" ( [^"\\\x7F\x00-\x1F] | "\\" ( ["\\/bfnrt] | "u" [0-9a-fA-F]{4} ) )* "\""
+number ::= "-"? ( "0" | [1-9] [0-9]{0,15} ) ( "." [0-9]{1,15} )? ( [eE] [-+]? [0-9]{1,3} )?
+ws     ::= | " " | "\n" [ \t]{0,20}
+"#;
+
+/// Picks the next token from output `idx`. A grammar is only checked against the picked
+/// token, because checking it against the whole vocabulary is slow.
+fn pick_token(
+    sampler: &mut LlamaSampler,
+    grammar: &mut Option<LlamaSampler>,
+    ctx: &LlamaContext<'_>,
+    idx: i32,
+) -> Result<LlamaToken, InferenceError> {
+    let token = sampler.sample(ctx, idx);
+    let Some(grammar) = grammar else { return Ok(token) };
+
+    let mut picked = LlamaTokenDataArray::new(vec![LlamaTokenData::new(token, 0.0, 0.0)], false);
+    grammar.apply(&mut picked);
+    let allowed = picked.data.first().is_some_and(|t| t.logit().is_finite());
+    let token = if allowed {
+        token
+    } else {
+        let mut all = ctx.token_data_array_ith(idx);
+        grammar.apply(&mut all);
+        sampler.apply(&mut all);
+        all.selected_token().ok_or_else(|| {
+            InferenceError::InferenceFailed("No token fits the JSON format".to_string())
+        })?
+    };
+    grammar
+        .try_accept(token)
+        .map_err(|e| InferenceError::InferenceFailed(format!("JSON format error: {e}")))?;
+    Ok(token)
+}
+
 /// Keeps only the likeliest tokens before the other samplers run. Without it they sort the
 /// whole vocabulary for every token, which takes about a third of the time on a fast GPU.
 const TOP_K: i32 = 40;
@@ -546,7 +590,8 @@ fn model_params(spec: &ModelSpec, ctx_size: u32) -> Pin<Box<LlamaModelParams>> {
 struct GenerateRequest {
     spec: ModelSpec,
     prompt: String,
-    json_mode: bool,
+    /// Makes the answer JSON in this GBNF grammar.
+    grammar: Option<String>,
     max_tokens_cap: Option<usize>,
     cancel: Arc<AtomicBool>,
     on_token: Option<Box<dyn FnMut(String) + Send>>,
@@ -779,7 +824,7 @@ fn spawn_inference_worker(
                                     &mut cached_tokens,
                                     raw_tokens,
                                     active_ctx,
-                                    req.json_mode,
+                                    req.grammar.as_deref(),
                                     req.max_tokens_cap,
                                     &req.cancel,
                                     req.on_token,
@@ -804,7 +849,7 @@ fn execute_generation(
     cached_tokens: &mut Vec<LlamaToken>,
     raw_tokens: Vec<LlamaToken>,
     ctx_size: u32,
-    json_mode: bool,
+    grammar: Option<&str>,
     max_tokens_cap: Option<usize>,
     cancel: &AtomicBool,
     mut on_token: Option<Box<dyn FnMut(String) + Send>>,
@@ -905,6 +950,11 @@ fn execute_generation(
         }
     );
 
+    let json_mode = grammar.is_some();
+    let mut grammar = grammar
+        .map(|g| LlamaSampler::grammar(model, g, "root"))
+        .transpose()
+        .map_err(|e| InferenceError::InferenceFailed(format!("Bad JSON grammar: {e}")))?;
     let mut sampler = if json_mode {
         LlamaSampler::chain_simple([
             LlamaSampler::top_k(TOP_K),
@@ -946,8 +996,8 @@ fn execute_generation(
             break;
         }
 
-        let token = sampler.sample(ctx, -1);
-        sampler.accept(token);
+        // The last batch has one output, for its last token.
+        let token = pick_token(&mut sampler, &mut grammar, ctx, batch.n_tokens() - 1)?;
 
         if token == eos_token || model.vocab().is_eog(token) {
             eprintln!("[llama] stop token at position {}", token_idx);
@@ -1379,7 +1429,7 @@ impl LlamaCppBackend {
     async fn run_inference_stream(
         &self,
         prompt: &str,
-        json_mode: bool,
+        grammar: Option<String>,
         max_tokens_cap: Option<usize>,
         cancel: Arc<AtomicBool>,
         on_token: Option<Box<dyn FnMut(String) + Send>>,
@@ -1398,7 +1448,7 @@ impl LlamaCppBackend {
             .send(WorkerCommand::Generate(GenerateRequest {
                 spec,
                 prompt: prompt.to_string(),
-                json_mode,
+                grammar,
                 max_tokens_cap,
                 cancel: cancel.clone(),
                 on_token,
@@ -1429,11 +1479,11 @@ impl LlamaCppBackend {
     async fn run_inference(
         &self,
         prompt: &str,
-        json_mode: bool,
+        grammar: Option<String>,
     ) -> Result<String, InferenceError> {
         let cancel = Arc::new(AtomicBool::new(false));
         let res = self
-            .run_inference_stream(prompt, json_mode, None, cancel, None)
+            .run_inference_stream(prompt, grammar, None, cancel, None)
             .await?;
         Ok(res.full_text)
     }
@@ -1441,12 +1491,12 @@ impl LlamaCppBackend {
     async fn run_inference_capped(
         &self,
         prompt: &str,
-        json_mode: bool,
+        grammar: Option<String>,
         max_tokens_cap: Option<usize>,
     ) -> Result<String, InferenceError> {
         let cancel = Arc::new(AtomicBool::new(false));
         let res = self
-            .run_inference_stream(prompt, json_mode, max_tokens_cap, cancel, None)
+            .run_inference_stream(prompt, grammar, max_tokens_cap, cancel, None)
             .await?;
         Ok(res.full_text)
     }
@@ -1652,7 +1702,7 @@ impl LocalInference for LlamaCppBackend {
     }
 
     async fn generate(&self, prompt: &str, _model: &str) -> Result<String, InferenceError> {
-        self.run_inference(prompt, false).await
+        self.run_inference(prompt, None).await
     }
 
     async fn generate_stream(
@@ -1662,7 +1712,7 @@ impl LocalInference for LlamaCppBackend {
         cancel: Arc<AtomicBool>,
         on_token: Box<dyn FnMut(String) + Send>,
     ) -> Result<StreamResult, InferenceError> {
-        self.run_inference_stream(prompt, false, None, cancel, Some(on_token))
+        self.run_inference_stream(prompt, None, None, cancel, Some(on_token))
             .await
     }
 
@@ -1678,7 +1728,7 @@ impl LocalInference for LlamaCppBackend {
     }
 
     async fn generate_json(&self, prompt: &str) -> Result<String, InferenceError> {
-        self.run_inference(prompt, true).await
+        self.run_inference(prompt, Some(JSON_GRAMMAR.to_string())).await
     }
 
     async fn generate_json_short(
@@ -1686,7 +1736,19 @@ impl LocalInference for LlamaCppBackend {
         prompt: &str,
         max_tokens: usize,
     ) -> Result<String, InferenceError> {
-        self.run_inference_capped(prompt, true, Some(max_tokens))
+        self.run_inference_capped(prompt, Some(JSON_GRAMMAR.to_string()), Some(max_tokens))
+            .await
+    }
+
+    async fn generate_json_schema(
+        &self,
+        prompt: &str,
+        schema: &str,
+        max_tokens: usize,
+    ) -> Result<String, InferenceError> {
+        let grammar = llama_cpp_2::json_schema_to_grammar(schema)
+            .map_err(|e| InferenceError::InferenceFailed(format!("Bad JSON schema: {e}")))?;
+        self.run_inference_capped(prompt, Some(grammar), Some(max_tokens))
             .await
     }
 

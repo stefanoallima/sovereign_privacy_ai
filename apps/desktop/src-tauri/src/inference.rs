@@ -123,6 +123,17 @@ pub trait LocalInference: Send + Sync {
         self.generate_json(prompt).await
     }
 
+    /// Generate JSON that matches a JSON schema. The embedded engine cannot break the
+    /// schema; other backends only see the prompt, so callers must still parse carefully.
+    async fn generate_json_schema(
+        &self,
+        prompt: &str,
+        _schema: &str,
+        max_tokens: usize,
+    ) -> Result<String, InferenceError> {
+        self.generate_json_short(prompt, max_tokens).await
+    }
+
     /// Ensure a model is downloaded and ready
     async fn ensure_model(&self, model_name: &str) -> Result<(), InferenceError>;
 
