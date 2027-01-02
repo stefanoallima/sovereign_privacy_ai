@@ -1,4 +1,3 @@
-use crate::gpu_detect;
 use crate::inference::{InferenceError, LocalInference, ModelStatus, StreamResult};
 use async_trait::async_trait;
 use directories::ProjectDirs;
@@ -15,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -22,6 +22,13 @@ use tokio::sync::{oneshot, Mutex};
 
 // Global backend singleton — llama.cpp only allows one init per process
 static LLAMA_BACKEND: OnceLock<LlamaBackendInit> = OnceLock::new();
+
+pub(crate) fn llama() -> &'static LlamaBackendInit {
+    LLAMA_BACKEND.get_or_init(|| {
+        eprintln!("[llama] initializing llama backend (one-time)");
+        LlamaBackendInit::init().expect("Failed to init llama backend")
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Model registry — all available local GGUF models
@@ -439,12 +446,73 @@ fn batch_size(ctx_size: u32) -> u32 {
 // Inference Worker Actor Protocol
 // ---------------------------------------------------------------------------
 
+/// How much of a model goes to the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuMode {
+    /// As much as fits in the free GPU memory.
+    Auto,
+    /// This many layers; 0 is CPU only.
+    Layers(u32),
+}
+
 #[derive(Clone)]
 struct ModelSpec {
     model_id: String,
     model_path: PathBuf,
     max_ctx_size: u32,
-    gpu_layers: u32,
+    gpu: GpuMode,
+}
+
+/// GPU memory left free for the screen and other apps.
+const GPU_MARGIN: usize = 512 * 1024 * 1024;
+
+fn context_params(ctx_size: u32) -> LlamaContextParams {
+    let n_cpus = std::thread::available_parallelism()
+        .map(|p| p.get() as u32)
+        .unwrap_or(4);
+    let (n_threads, n_threads_batch) = compute_thread_counts(n_cpus);
+    LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(ctx_size))
+        .with_n_batch(batch_size(ctx_size))
+        .with_n_threads(n_threads)
+        .with_n_threads_batch(n_threads_batch)
+        .with_type_k(KvCacheType::Q8_0)
+        .with_type_v(KvCacheType::Q8_0)
+}
+
+/// Decides what goes to the GPU. In `Auto`, llama.cpp measures the model against the
+/// free GPU memory; for mixture-of-experts models it keeps the experts that do not fit
+/// on the CPU and everything else on the GPU.
+fn model_params(spec: &ModelSpec, ctx_size: u32) -> Pin<Box<LlamaModelParams>> {
+    let layers = |n| Box::pin(LlamaModelParams::default().with_n_gpu_layers(n));
+    match spec.gpu {
+        GpuMode::Layers(n) => return layers(n),
+        GpuMode::Auto if !llama().supports_gpu_offload() => return layers(0),
+        GpuMode::Auto => {}
+    }
+    let Some(path) = spec
+        .model_path
+        .to_str()
+        .and_then(|p| std::ffi::CString::new(p).ok())
+    else {
+        return layers(0);
+    };
+    let mut params = Box::pin(LlamaModelParams::default());
+    let fit = params.as_mut().fit_params(
+        &path,
+        &mut context_params(ctx_size),
+        &mut vec![GPU_MARGIN; llama_cpp_2::max_devices()],
+        ctx_size,
+        None,
+        3, // GGML_LOG_LEVEL_WARN
+    );
+    match fit {
+        Ok(_) => params,
+        Err(e) => {
+            eprintln!("[llama] could not fit the model on the GPU, using the CPU: {e}");
+            layers(0)
+        }
+    }
 }
 
 struct GenerateRequest {
@@ -496,11 +564,13 @@ fn spawn_inference_worker(
     rx: mpsc::Receiver<WorkerCommand>,
     loaded_status: Arc<std::sync::Mutex<Option<(String, u32)>>>,
     speed_tps: Arc<AtomicU32>,
-) {
-    let _ = std::thread::Builder::new()
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("llama-worker".into())
         .spawn(move || {
             let mut pending_cmd: Option<WorkerCommand> = None;
+            // Context to reload the same model with.
+            let mut grown_ctx: Option<u32> = None;
 
             'outer: loop {
                 let cmd = match pending_cmd.take() {
@@ -535,18 +605,22 @@ fn spawn_inference_worker(
                 };
                 pending_cmd = Some(cmd);
 
-                let backend = LLAMA_BACKEND.get_or_init(|| {
-                    eprintln!("[llama] initializing llama backend (one-time)");
-                    LlamaBackendInit::init().expect("Failed to init llama backend")
-                });
+                let backend = llama();
+                let env_ctx_override = std::env::var("AILOCALMIND_MAX_CTX")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok());
+                let mut active_ctx = grown_ctx
+                    .take()
+                    .map(|n| n.min(spec.max_ctx_size))
+                    .unwrap_or_else(|| initial_ctx_size(spec.max_ctx_size, env_ctx_override));
 
                 eprintln!(
-                    "[llama] loading model {} from {} (gpu_layers={})",
+                    "[llama] loading model {} from {} (gpu={:?})",
                     spec.model_id,
                     spec.model_path.display(),
-                    spec.gpu_layers
+                    spec.gpu
                 );
-                let model_params = LlamaModelParams::default().with_n_gpu_layers(spec.gpu_layers);
+                let model_params = model_params(&spec, active_ctx);
                 let model = match LlamaModel::load_from_file(backend, &spec.model_path, &model_params) {
                     Ok(m) => m,
                     Err(e) => {
@@ -560,31 +634,24 @@ fn spawn_inference_worker(
                     }
                 };
 
-                eprintln!("[llama] model {} loaded successfully", spec.model_id);
+                // Negative means all of them.
+                let gpu_layers = if backend.supports_gpu_offload() {
+                    u32::try_from(model_params.n_gpu_layers())
+                        .unwrap_or(u32::MAX)
+                        .min(model.n_layer() + 1)
+                } else {
+                    0
+                };
+                eprintln!(
+                    "[llama] model {} loaded, {gpu_layers} layers use the GPU",
+                    spec.model_id
+                );
                 *loaded_status.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((spec.model_id.clone(), spec.gpu_layers));
-
-                let env_ctx_override = std::env::var("AILOCALMIND_MAX_CTX")
-                    .ok()
-                    .and_then(|v| v.parse::<u32>().ok());
-                let mut active_ctx = initial_ctx_size(spec.max_ctx_size, env_ctx_override);
+                    Some((spec.model_id.clone(), gpu_layers));
 
                 // Middle loop: keeps `model` loaded across dynamic context reallocations
                 'ctx_loop: loop {
-                    let n_cpus = std::thread::available_parallelism()
-                        .map(|p| p.get() as u32)
-                        .unwrap_or(4);
-                    let (n_threads, n_threads_batch) = compute_thread_counts(n_cpus);
-
-                    let ctx_params = LlamaContextParams::default()
-                        .with_n_ctx(Some(NonZeroU32::new(active_ctx).unwrap()))
-                        .with_n_batch(batch_size(active_ctx))
-                        .with_n_threads(n_threads)
-                        .with_n_threads_batch(n_threads_batch)
-                        .with_type_k(KvCacheType::Q8_0)
-                        .with_type_v(KvCacheType::Q8_0);
-
-                    let mut ctx = match model.new_context(backend, ctx_params) {
+                    let mut ctx = match model.new_context(backend, context_params(active_ctx)) {
                         Ok(c) => c,
                         Err(e) => {
                             if let Some(failed) = pending_cmd.take() {
@@ -620,7 +687,7 @@ fn spawn_inference_worker(
                                 reply,
                             } => {
                                 if req_spec.model_id == spec.model_id
-                                    && req_spec.gpu_layers == spec.gpu_layers
+                                    && req_spec.gpu == spec.gpu
                                 {
                                     let _ = reply.send(Ok(()));
                                     continue 'req_loop;
@@ -633,7 +700,7 @@ fn spawn_inference_worker(
                             }
                             WorkerCommand::Generate(req) => {
                                 if req.spec.model_id != spec.model_id
-                                    || req.spec.gpu_layers != spec.gpu_layers
+                                    || req.spec.gpu != spec.gpu
                                 {
                                     pending_cmd = Some(WorkerCommand::Generate(req));
                                     break 'ctx_loop;
@@ -668,6 +735,12 @@ fn spawn_inference_worker(
                                         );
                                         active_ctx = grown;
                                         pending_cmd = Some(WorkerCommand::Generate(req));
+                                        if gpu_layers > 0 && spec.gpu == GpuMode::Auto {
+                                            // A longer context leaves less GPU memory for
+                                            // the model, so share it out again.
+                                            grown_ctx = Some(grown);
+                                            break 'ctx_loop;
+                                        }
                                         continue 'ctx_loop;
                                     }
                                 }
@@ -692,7 +765,8 @@ fn spawn_inference_worker(
 
                 *loaded_status.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
-        });
+        })
+        .ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -952,6 +1026,7 @@ fn execute_generation(
 pub struct LlamaCppBackend {
     models_dir: PathBuf,
     worker_tx: std::sync::Mutex<mpsc::Sender<WorkerCommand>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     loaded_status: Arc<std::sync::Mutex<Option<(String, u32)>>>,
     download_progress: Arc<AtomicU8>,
     /// Which model ID should be loaded / is active
@@ -962,6 +1037,20 @@ pub struct LlamaCppBackend {
     last_gen_speed_tps: Arc<AtomicU32>,
     /// Cancellation flag for the active generation request
     active_cancel: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
+}
+
+impl Drop for LlamaCppBackend {
+    /// Waits for the worker to free the model: the process crashes if it exits while
+    /// GPU memory is being freed. Not for long, so an answer in progress cannot block quitting.
+    fn drop(&mut self) {
+        // The worker stops when its channel closes.
+        self.worker_tx = std::sync::Mutex::new(mpsc::channel().0);
+        let Some(worker) = self.worker.take() else { return };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !worker.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 impl LlamaCppBackend {
@@ -994,11 +1083,12 @@ impl LlamaCppBackend {
         let (tx, rx) = mpsc::channel();
         let loaded_status = Arc::new(std::sync::Mutex::new(None));
         let last_gen_speed_tps = Arc::new(AtomicU32::new(0));
-        spawn_inference_worker(rx, loaded_status.clone(), last_gen_speed_tps.clone());
+        let worker = spawn_inference_worker(rx, loaded_status.clone(), last_gen_speed_tps.clone());
 
         Ok(LlamaCppBackend {
             models_dir,
             worker_tx: std::sync::Mutex::new(tx),
+            worker,
             loaded_status,
             download_progress: Arc::new(AtomicU8::new(0)),
             active_model_id: Arc::new(Mutex::new(initial_model)),
@@ -1203,27 +1293,20 @@ impl LlamaCppBackend {
         }
 
         let gpu_user_enabled = self.gpu_enabled.load(Ordering::Relaxed);
-        let model_size_for_gpu = info.size_bytes;
-        let gpu_layers = if !gpu_user_enabled {
-            0
+        let gpu = if !gpu_user_enabled {
+            GpuMode::Layers(0)
         } else {
-            match std::env::var("AILOCALMIND_GPU_LAYERS")
+            std::env::var("AILOCALMIND_GPU_LAYERS")
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok())
-            {
-                Some(manual) => manual,
-                None => {
-                    let gpu = gpu_detect::detect_gpu();
-                    gpu_detect::recommended_gpu_layers(&gpu, model_size_for_gpu)
-                }
-            }
+                .map_or(GpuMode::Auto, GpuMode::Layers)
         };
 
         Ok(ModelSpec {
             model_id: active_id,
             model_path,
             max_ctx_size: info.ctx_size,
-            gpu_layers,
+            gpu,
         })
     }
 
@@ -1531,7 +1614,7 @@ impl LocalInference for LlamaCppBackend {
     async fn is_available(&self) -> bool {
         self.list_models()
             .iter()
-            .any(|m| self.is_file_downloaded(&m.filename))
+            .any(|m| self.is_model_downloaded(m))
     }
 
     async fn generate(&self, prompt: &str, _model: &str) -> Result<String, InferenceError> {
@@ -1581,7 +1664,7 @@ impl LocalInference for LlamaCppBackend {
             .cloned();
 
         if let Some(info) = info {
-            if self.is_file_downloaded(&info.filename) {
+            if self.is_model_downloaded(&info) {
                 return Ok(());
             }
             self.download_model_by_id(&info.id).await
@@ -1613,7 +1696,7 @@ impl LocalInference for LlamaCppBackend {
 
         let (is_downloaded, model_name, model_size) = if let Some(info) = &info {
             (
-                self.is_file_downloaded(&info.filename),
+                self.is_model_downloaded(info),
                 info.filename.clone(),
                 info.size_bytes,
             )
@@ -1768,6 +1851,12 @@ mod tests {
         println!("second ({:.1} tok/s): {b}", backend.last_gen_speed_tps());
         assert!(b.contains("Paris"), "{b}");
 
+        // Long enough to measure the speed.
+        let long = ask(system, "Explain in about 120 words how a rental contract can be ended early.");
+        let c = backend.generate(&long, &id).await.unwrap();
+        println!("long ({:.1} tok/s): {c}", backend.last_gen_speed_tps());
+        assert!(c.split_whitespace().count() > 40, "{c}");
+
         let json = backend
             .generate_json(&ask(system, "Return only JSON: an object whose key city is Rome."))
             .await
@@ -1880,7 +1969,7 @@ mod tests {
         file.set_len(size).unwrap();
         drop(file);
 
-        let backend = LLAMA_BACKEND.get_or_init(|| LlamaBackendInit::init().unwrap());
+        let backend = llama();
         let params = LlamaModelParams::default().with_vocab_only(true);
         let model = LlamaModel::load_from_file(backend, &path, &params).unwrap();
         let tokens = model
