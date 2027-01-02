@@ -484,7 +484,17 @@ fn context_params(ctx_size: u32) -> LlamaContextParams {
 /// free GPU memory; for mixture-of-experts models it keeps the experts that do not fit
 /// on the CPU and everything else on the GPU.
 fn model_params(spec: &ModelSpec, ctx_size: u32) -> Pin<Box<LlamaModelParams>> {
-    let layers = |n| Box::pin(LlamaModelParams::default().with_n_gpu_layers(n));
+    let layers = |n| {
+        let params = LlamaModelParams::default().with_n_gpu_layers(n);
+        Box::pin(if n == 0 {
+            // Otherwise llama.cpp still sends some work to the GPU, which is slower.
+            params
+                .with_devices(llama(), &[])
+                .expect("an empty list is always valid")
+        } else {
+            params
+        })
+    };
     match spec.gpu {
         GpuMode::Layers(n) => return layers(n),
         GpuMode::Auto if !llama().supports_gpu_offload() => return layers(0),
