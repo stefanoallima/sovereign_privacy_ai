@@ -18,10 +18,9 @@ describe("localTemplate", () => {
     );
   });
 
-  it("turns LFM2.5's thinking off with a finished thought", () => {
+  it("lets LFM2.5 think", () => {
     expect(localTemplate("lfm2.5-8b").ask("hi")).toBe(
-      "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n" +
-        "<think>\nI can answer this directly.\n</think>\n\n"
+      "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
     );
   });
 

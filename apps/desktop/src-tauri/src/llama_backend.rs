@@ -2,6 +2,7 @@ use crate::inference::{InferenceError, LocalInference, ModelStatus, StreamResult
 use async_trait::async_trait;
 use directories::ProjectDirs;
 use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams};
+use llama_cpp_2::context::session::{LlamaStateSeqFlags, SeqState};
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend as LlamaBackendInit;
 use llama_cpp_2::llama_batch::LlamaBatch;
@@ -737,6 +738,7 @@ fn spawn_inference_worker(
                         }
                     };
                     let mut cached_tokens: Vec<LlamaToken> = Vec::new();
+                    let mut saved_prompts: Vec<SavedPrompt> = Vec::new();
 
                     // Inner loop: reuses `model`, `ctx`, and KV cache across consecutive turns
                     'req_loop: loop {
@@ -822,6 +824,7 @@ fn spawn_inference_worker(
                                     &model,
                                     &mut ctx,
                                     &mut cached_tokens,
+                                    &mut saved_prompts,
                                     raw_tokens,
                                     active_ctx,
                                     req.grammar.as_deref(),
@@ -842,11 +845,95 @@ fn spawn_inference_worker(
         .ok()
 }
 
+/// A conversation the engine has read, kept in memory while it works on something else.
+struct SavedPrompt {
+    tokens: Vec<LlamaToken>,
+    state: SeqState,
+}
+
+const MAX_SAVED_PROMPTS: usize = 2;
+/// Reading fewer tokens again is quicker than it is worth saving them.
+const MIN_SAVED_TOKENS: usize = 256;
+const MAX_SAVED_BYTES: usize = 512 * 1024 * 1024;
+
+/// How many of the `read` tokens can be kept for a prompt that starts with `common` of them.
+/// Models with a running state cannot go back to an earlier point.
+fn reusable(common: usize, read: usize, can_rewind: bool) -> usize {
+    if can_rewind || common == read {
+        common
+    } else {
+        0
+    }
+}
+
+/// Keeps a copy of what the context has read, unless it is too short or too big.
+fn save_prompt(ctx: &LlamaContext<'_>, read: &[LlamaToken], saved: &mut Vec<SavedPrompt>) {
+    let all = LlamaStateSeqFlags::empty();
+    if read.len() < MIN_SAVED_TOKENS || ctx.state_seq_get_size_ext(0, all) > MAX_SAVED_BYTES {
+        return;
+    }
+    if let Ok(state) = ctx.state_seq_get(0, all) {
+        saved.push(SavedPrompt { tokens: read.to_vec(), state });
+    }
+}
+
+/// Makes the context hold the longest known start of `prompt` and returns its length.
+fn reuse_prefix(
+    ctx: &mut LlamaContext<'_>,
+    cached: &mut Vec<LlamaToken>,
+    saved: &mut Vec<SavedPrompt>,
+    prompt: &[LlamaToken],
+    can_rewind: bool,
+) -> usize {
+    // At least one token must be read to get the first answer token.
+    let usable = |read: &[LlamaToken]| {
+        let common = longest_common_prefix(read, prompt).min(prompt.len().saturating_sub(1));
+        reusable(common, read.len(), can_rewind)
+    };
+    let mut keep = usable(cached);
+    let best = (0..saved.len())
+        .map(|i| (usable(&saved[i].tokens), i))
+        .max()
+        .filter(|&(len, _)| len > keep);
+
+    // Most of what was read is about to go: this is another conversation or task.
+    if can_rewind && keep < cached.len() / 2 {
+        save_prompt(ctx, cached, saved);
+    }
+
+    if let Some((len, i)) = best {
+        let prompt = saved.remove(i);
+        ctx.clear_kv_cache();
+        cached.clear();
+        keep = 0;
+        if ctx.state_seq_set(&prompt.state, 0).is_ok() {
+            *cached = prompt.tokens;
+            keep = len;
+        }
+    }
+    if saved.len() > MAX_SAVED_PROMPTS {
+        saved.remove(0);
+    }
+
+    let rewound = keep > 0
+        && (keep == cached.len()
+            || matches!(ctx.clear_kv_cache_seq(Some(0), Some(keep as u32), None), Ok(true)));
+    if rewound {
+        cached.truncate(keep);
+        keep
+    } else {
+        ctx.clear_kv_cache();
+        cached.clear();
+        0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_generation(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
     cached_tokens: &mut Vec<LlamaToken>,
+    saved_prompts: &mut Vec<SavedPrompt>,
     raw_tokens: Vec<LlamaToken>,
     ctx_size: u32,
     grammar: Option<&str>,
@@ -874,25 +961,8 @@ fn execute_generation(
         ));
     }
 
-    // Keep at least 1 token to prefill with logits = true.
-    let mut common_len = longest_common_prefix(cached_tokens, &tokens_list)
-        .min(tokens_list.len().saturating_sub(1));
-
-    if common_len == 0 {
-        ctx.clear_kv_cache();
-        cached_tokens.clear();
-    } else if common_len < cached_tokens.len() {
-        match ctx.clear_kv_cache_seq(Some(0), Some(common_len as u32), None) {
-            Ok(true) => {
-                cached_tokens.truncate(common_len);
-            }
-            Ok(false) | Err(_) => {
-                ctx.clear_kv_cache();
-                cached_tokens.clear();
-                common_len = 0;
-            }
-        }
-    }
+    let can_rewind = !model.is_recurrent() && !model.is_hybrid();
+    let common_len = reuse_prefix(ctx, cached_tokens, saved_prompts, &tokens_list, can_rewind);
 
     eprintln!(
         "[llama] kv cache reuse: {}/{} prompt tokens cached ({} to prefill, ctx_size={})",
@@ -949,6 +1019,15 @@ fn execute_generation(
             0.0
         }
     );
+
+    // A model that cannot rewind needs the state from before its answer: the next prompt
+    // has the answer without the thoughts.
+    if !can_rewind && grammar.is_none() {
+        save_prompt(ctx, cached_tokens, saved_prompts);
+        if saved_prompts.len() > MAX_SAVED_PROMPTS {
+            saved_prompts.remove(0);
+        }
+    }
 
     let json_mode = grammar.is_some();
     let mut grammar = grammar
@@ -1502,6 +1581,23 @@ impl LlamaCppBackend {
     }
 }
 
+/// Puts one question in the chat format of the model, without thinking. Small models find
+/// clearly more this way than with the bare text. Same formats as `local-template.ts`.
+fn as_chat(model_id: &str, prompt: &str) -> String {
+    let id = model_id.to_lowercase();
+    if id.contains("gemma") {
+        return format!("<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n");
+    }
+    let thought = if id.contains("lfm") {
+        "<think>\nI can answer this directly.\n</think>\n\n"
+    } else if id.contains("qwen4") {
+        "<think></think>"
+    } else {
+        "<think>\n\n</think>\n\n"
+    };
+    format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n{thought}")
+}
+
 /// Published checksums. Models without one are checked by size only.
 fn known_sha256(model_id: &str) -> Option<&'static str> {
     match model_id {
@@ -1746,6 +1842,7 @@ impl LocalInference for LlamaCppBackend {
         schema: &str,
         max_tokens: usize,
     ) -> Result<String, InferenceError> {
+        let prompt = &as_chat(&self.get_active_model_id().await, prompt);
         let grammar = llama_cpp_2::json_schema_to_grammar(schema)
             .map_err(|e| InferenceError::InferenceFailed(format!("Bad JSON schema: {e}")))?;
         self.run_inference_capped(prompt, Some(grammar), Some(max_tokens))
@@ -1916,6 +2013,11 @@ mod tests {
         assert!(path.to_string_lossy().contains("test.gguf"));
     }
 
+    /// The app shows and remembers answers without the thoughts.
+    fn answer_only(text: &str) -> &str {
+        text.rsplit("</think>").next().unwrap_or(text).trim()
+    }
+
     /// Runs a model that is already downloaded: a question, a follow-up, then JSON.
     /// Choose it with LLAMA_TEST_MODEL (default qwen3-1.7b); set
     /// AILOCALMIND_GPU_LAYERS=0 to keep it on the CPU.
@@ -1926,7 +2028,7 @@ mod tests {
         let (system, think) = if id.starts_with("qwen4") {
             ("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n", "<think></think>")
         } else if id.starts_with("lfm") {
-            ("", "<think>\nI can answer this directly.\n</think>\n\n")
+            ("", "") // thinks; see `answer_only`
         } else {
             ("", "<think>\n\n</think>\n\n")
         };
@@ -1944,7 +2046,7 @@ mod tests {
         println!("first ({:.1} tok/s): {a}", backend.last_gen_speed_tps());
         assert!(a.contains("Rome"), "{a}");
 
-        let second = ask(&format!("{first}{a}<|im_end|>\n"), "And of France?");
+        let second = ask(&format!("{first}{}<|im_end|>\n", answer_only(&a)), "And of France?");
         let b = backend.generate(&second, &id).await.unwrap();
         println!("second ({:.1} tok/s): {b}", backend.last_gen_speed_tps());
         assert!(b.contains("Paris"), "{b}");
@@ -1961,6 +2063,44 @@ mod tests {
             .unwrap();
         println!("json: {json}");
         assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap()["city"], "Rome");
+    }
+
+    #[test]
+    fn only_rewindable_models_keep_part_of_what_they_read() {
+        assert_eq!(reusable(5, 9, true), 5);
+        assert_eq!(reusable(5, 9, false), 0);
+        assert_eq!(reusable(9, 9, false), 9);
+    }
+
+    /// Chat, other task, back to the chat. The log shows how much was read again.
+    #[tokio::test]
+    #[ignore]
+    async fn real_model_returns_to_an_earlier_chat() {
+        let id = std::env::var("LLAMA_TEST_MODEL").unwrap_or_else(|_| "qwen3-1.7b".into());
+        let think = match id.starts_with("lfm") {
+            true => "", // thinks; see `answer_only`
+            false => "<think>\n\n</think>\n\n",
+        };
+        let backend = LlamaCppBackend::new().unwrap();
+        backend.set_active_model(&id).await.unwrap();
+        let ask = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n{think}");
+
+        let rules: String = (1..=40)
+            .map(|n| format!("Rule {n}: the fee for room {n} is {} euros per night.\n", 100 + n))
+            .collect();
+        let chat = ask(&format!("{rules}\nWhat is the fee for room 7? Answer with the number only."));
+        let a = answer_only(&backend.generate(&chat, &id).await.unwrap()).to_string();
+        println!("chat: {a}");
+        assert!(a.contains("107"), "{a}");
+
+        let other = backend.generate(&ask("Name the capital of Italy."), &id).await.unwrap();
+        println!("other task: {other}");
+        assert!(other.contains("Rome"), "{other}");
+
+        let back = format!("{chat}{a}<|im_end|>\n{}", ask("And for room 31? Answer with the number only."));
+        let b = answer_only(&backend.generate(&back, &id).await.unwrap()).to_string();
+        println!("back in the chat: {b}");
+        assert!(b.contains("131"), "{b}");
     }
 
     /// Serves `body` once with Range support, closing early after `cut` bytes if set.

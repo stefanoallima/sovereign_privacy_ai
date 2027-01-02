@@ -6,7 +6,7 @@ export interface LocalTemplate {
   message: (role: string, content: string) => string;
   /** Background information in the middle of a chat. */
   note: (content: string) => string;
-  /** The user's turn plus the opening of the answer, with thinking turned off. */
+  /** The user's turn plus the opening of the answer, with thinking turned off if the model is good enough without. */
   ask: (content: string) => string;
 }
 
@@ -31,14 +31,13 @@ const QWEN4: LocalTemplate = {
   ask: (content) => `${chatml("user", content)}<|im_start|>assistant\n${NO_THINKING}`,
 };
 
-// LFM2.5 always thinks unless its answer opens with a finished thought. With an empty
-// one it still thinks about half the time.
-const LFM_THOUGHT = "<think>\nI can answer this directly.\n</think>\n\n";
+// LFM2.5 may think: without it, it misreads facts in the text it is given (7 of 12
+// questions right instead of 11 or 12), and it is fast enough to afford it.
 const LFM: LocalTemplate = {
   start: "",
   message: chatml,
   note: chatmlNote,
-  ask: (content) => `${chatml("user", content)}<|im_start|>assistant\n${LFM_THOUGHT}`,
+  ask: (content) => `${chatml("user", content)}<|im_start|>assistant\n`,
 };
 
 // Gemma has no system role and calls the assistant "model".
