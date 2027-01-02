@@ -31,6 +31,16 @@ const QWEN4: LocalTemplate = {
   ask: (content) => `${chatml("user", content)}<|im_start|>assistant\n${NO_THINKING}`,
 };
 
+// LFM2.5 always thinks unless its answer opens with a finished thought. With an empty
+// one it still thinks about half the time.
+const LFM_THOUGHT = "<think>\nI can answer this directly.\n</think>\n\n";
+const LFM: LocalTemplate = {
+  start: "",
+  message: chatml,
+  note: chatmlNote,
+  ask: (content) => `${chatml("user", content)}<|im_start|>assistant\n${LFM_THOUGHT}`,
+};
+
 // Gemma has no system role and calls the assistant "model".
 const gemma = (role: string, content: string) =>
   `<start_of_turn>${role === "assistant" ? "model" : "user"}\n${content}<end_of_turn>\n`;
@@ -44,6 +54,7 @@ const GEMMA: LocalTemplate = {
 /** `modelId` is a built-in id or a user-added one such as "custom-owner-Qwen4-35B". */
 export function localTemplate(modelId: string): LocalTemplate {
   if (/gemma/i.test(modelId)) return GEMMA;
+  if (/lfm[-_]?2\.5/i.test(modelId)) return LFM;
   if (/qwen[-_]?4([-_.]|$)/i.test(modelId)) return QWEN4;
   return QWEN3;
 }

@@ -18,6 +18,13 @@ describe("localTemplate", () => {
     );
   });
 
+  it("turns LFM2.5's thinking off with a finished thought", () => {
+    expect(localTemplate("lfm2.5-8b").ask("hi")).toBe(
+      "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n" +
+        "<think>\nI can answer this directly.\n</think>\n\n"
+    );
+  });
+
   it("recognises user-added models without confusing size with version", () => {
     expect(localTemplate("custom-bartowski-Qwen4-35B-A3B-GGUF").start).toContain("Reasoning");
     expect(localTemplate("custom-unsloth-Qwen3-4B-GGUF").start).toBe("");

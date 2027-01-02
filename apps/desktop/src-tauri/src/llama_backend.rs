@@ -139,6 +139,20 @@ pub fn local_model_registry() -> Vec<LocalModelInfo> {
             extra_files: vec![],
         },
         LocalModelInfo {
+            id: "lfm2.5-8b".into(),
+            name: "LFM2.5 8B (Fast)".into(),
+            filename: "LFM2.5-8B-A1B-UD-IQ4_XS.gguf".into(),
+            url: "https://huggingface.co/unsloth/LFM2.5-8B-A1B-GGUF/resolve/main/LFM2.5-8B-A1B-UD-IQ4_XS.gguf".into(),
+            size_bytes: 4_264_996_448,
+            ctx_size: 16384,
+            description: "Very fast on a graphics card with 6 GB. Commercial use is limited to companies under $10M yearly revenue.".into(),
+            speed_tier: "very-fast".into(),
+            intelligence_tier: "high".into(),
+            is_downloaded: false,
+            local_path: None,
+            extra_files: vec![],
+        },
+        LocalModelInfo {
             id: "qwen3-8b".into(),
             name: "Qwen3 8B (Full)".into(),
             filename: "Qwen3-8B-Q4_K_M.gguf".into(),
@@ -441,6 +455,10 @@ fn extract_valid_utf8_prefix(buf: &mut Vec<u8>) -> String {
 fn batch_size(ctx_size: u32) -> u32 {
     if ctx_size >= 32768 { 512 } else { 256 }
 }
+
+/// Keeps only the likeliest tokens before the other samplers run. Without it they sort the
+/// whole vocabulary for every token, which takes about a third of the time on a fast GPU.
+const TOP_K: i32 = 40;
 
 // ---------------------------------------------------------------------------
 // Inference Worker Actor Protocol
@@ -888,9 +906,14 @@ fn execute_generation(
     );
 
     let mut sampler = if json_mode {
-        LlamaSampler::chain_simple([LlamaSampler::temp(0.1), LlamaSampler::dist(42)])
+        LlamaSampler::chain_simple([
+            LlamaSampler::top_k(TOP_K),
+            LlamaSampler::temp(0.1),
+            LlamaSampler::dist(42),
+        ])
     } else {
         LlamaSampler::chain_simple([
+            LlamaSampler::top_k(TOP_K),
             LlamaSampler::temp(0.7),
             LlamaSampler::top_p(0.9, 1),
             LlamaSampler::dist(1234),
@@ -1432,6 +1455,7 @@ impl LlamaCppBackend {
 /// Published checksums. Models without one are checked by size only.
 fn known_sha256(model_id: &str) -> Option<&'static str> {
     match model_id {
+        "lfm2.5-8b" => Some("36a4f1c9fd045794e23978174aefda27971fdc2f257d6d032e3a26c047fe0eca"),
         "qwen4-35b" => Some("6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"),
         _ => None,
     }
@@ -1839,6 +1863,8 @@ mod tests {
         let id = std::env::var("LLAMA_TEST_MODEL").unwrap_or_else(|_| "qwen3-1.7b".into());
         let (system, think) = if id.starts_with("qwen4") {
             ("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n", "<think></think>")
+        } else if id.starts_with("lfm") {
+            ("", "<think>\nI can answer this directly.\n</think>\n\n")
         } else {
             ("", "<think>\n\n</think>\n\n")
         };
